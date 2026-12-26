@@ -130,3 +130,12 @@ def converse(graph, sid, question):
         with _guard:
             _sessions[sid] = previous, pending
         return dict(result, session_id=sid, retries=state["attempts"])
+
+
+def start_example(sid, plan, run):
+    """Seed an ordinary follow-up session without a model call."""
+    result = breakdown(plan, run(comparison(plan))) if plan.analysis == "delta" else run(plan)
+    if result["status"] == "ok":
+        with _guard:
+            _sessions[sid] = plan, ""
+    return dict(result, session_id=sid, retries=0)

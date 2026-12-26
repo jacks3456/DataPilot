@@ -90,3 +90,14 @@ def test_retry_cap():
     with pytest.raises(main.HTTPException) as exc:
         converse(graph, str(uuid4()), "试验")
     assert exc.value.status_code == 502 and len(calls) == 2
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DB"), reason="requires demo DB")
+def test_examples(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    for name, count in [("trend", 12), ("channels", 4), ("regions", 4), ("change", 4)]:
+        data = client.post("/api/examples/" + name).json()
+        assert data["status"] == "ok" and len(data["rows"]) == count
+        assert data["session_id"]
+    assert data["totals"]["delta"] == -34849395
+    assert client.post("/api/examples/unknown").status_code == 404
