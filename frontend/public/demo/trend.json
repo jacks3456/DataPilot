@@ -1,0 +1,79 @@
+{
+  "status": "ok",
+  "plan": {
+    "metric": "net_sales",
+    "analysis": "query",
+    "start": "2025-01-01",
+    "end": "2026-01-01",
+    "group_by": [
+      "month"
+    ],
+    "region": null,
+    "channel": null
+  },
+  "sql": "SELECT CAST(date_trunc(%(date_trunc_1)s::VARCHAR, CAST(analytics.sales_events.day AS TIMESTAMP WITHOUT TIME ZONE)) AS DATE) AS month, sum(analytics.sales_events.amount_fen) AS net_sales \nFROM analytics.sales_events \nWHERE analytics.sales_events.day >= %(day_1)s::DATE AND analytics.sales_events.day < %(day_2)s::DATE GROUP BY CAST(date_trunc(%(date_trunc_1)s::VARCHAR, CAST(analytics.sales_events.day AS TIMESTAMP WITHOUT TIME ZONE)) AS DATE) \nHAVING count(*) > %(count_1)s::INTEGER ORDER BY month \n LIMIT %(param_1)s::INTEGER",
+  "params": {
+    "date_trunc_1": "month",
+    "day_1": "2025-01-01",
+    "day_2": "2026-01-01",
+    "count_1": 0,
+    "param_1": 501
+  },
+  "columns": [
+    "month",
+    "net_sales"
+  ],
+  "rows": [
+    {
+      "month": "2025-01-01",
+      "net_sales": 150362960
+    },
+    {
+      "month": "2025-02-01",
+      "net_sales": 135530560
+    },
+    {
+      "month": "2025-03-01",
+      "net_sales": 150033228
+    },
+    {
+      "month": "2025-04-01",
+      "net_sales": 145202454
+    },
+    {
+      "month": "2025-05-01",
+      "net_sales": 149869734
+    },
+    {
+      "month": "2025-06-01",
+      "net_sales": 115020339
+    },
+    {
+      "month": "2025-07-01",
+      "net_sales": 150053427
+    },
+    {
+      "month": "2025-08-01",
+      "net_sales": 142054894
+    },
+    {
+      "month": "2025-09-01",
+      "net_sales": 144158495
+    },
+    {
+      "month": "2025-10-01",
+      "net_sales": 150109187
+    },
+    {
+      "month": "2025-11-01",
+      "net_sales": 145028990
+    },
+    {
+      "month": "2025-12-01",
+      "net_sales": 149630810
+    }
+  ],
+  "truncated": false,
+  "unit": "分",
+  "retries": 0
+}

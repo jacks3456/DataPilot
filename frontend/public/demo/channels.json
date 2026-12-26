@@ -1,0 +1,46 @@
+{
+  "status": "ok",
+  "plan": {
+    "metric": "paid_orders",
+    "analysis": "query",
+    "start": "2025-01-01",
+    "end": "2026-01-01",
+    "group_by": [
+      "channel"
+    ],
+    "region": null,
+    "channel": null
+  },
+  "sql": "SELECT analytics.paid_orders.channel, count(analytics.paid_orders.order_id) AS paid_orders \nFROM analytics.paid_orders \nWHERE analytics.paid_orders.day >= %(day_1)s::DATE AND analytics.paid_orders.day < %(day_2)s::DATE GROUP BY analytics.paid_orders.channel \nHAVING count(*) > %(count_1)s::INTEGER ORDER BY analytics.paid_orders.channel \n LIMIT %(param_1)s::INTEGER",
+  "params": {
+    "day_1": "2025-01-01",
+    "day_2": "2026-01-01",
+    "count_1": 0,
+    "param_1": 501
+  },
+  "columns": [
+    "channel",
+    "paid_orders"
+  ],
+  "rows": [
+    {
+      "channel": "商城",
+      "paid_orders": 23916
+    },
+    {
+      "channel": "搜索",
+      "paid_orders": 23911
+    },
+    {
+      "channel": "直播",
+      "paid_orders": 22605
+    },
+    {
+      "channel": "门店",
+      "paid_orders": 23909
+    }
+  ],
+  "truncated": false,
+  "unit": "笔",
+  "retries": 0
+}

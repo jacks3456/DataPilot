@@ -1,0 +1,70 @@
+{
+  "status": "ok",
+  "plan": {
+    "metric": "net_sales",
+    "analysis": "delta",
+    "start": "2025-06-01",
+    "end": "2025-07-01",
+    "group_by": [
+      "channel"
+    ],
+    "region": null,
+    "channel": null
+  },
+  "sql": "SELECT CAST(date_trunc(%(date_trunc_1)s::VARCHAR, CAST(analytics.sales_events.day AS TIMESTAMP WITHOUT TIME ZONE)) AS DATE) AS month, analytics.sales_events.channel, sum(analytics.sales_events.amount_fen) AS net_sales \nFROM analytics.sales_events \nWHERE analytics.sales_events.day >= %(day_1)s::DATE AND analytics.sales_events.day < %(day_2)s::DATE GROUP BY CAST(date_trunc(%(date_trunc_1)s::VARCHAR, CAST(analytics.sales_events.day AS TIMESTAMP WITHOUT TIME ZONE)) AS DATE), analytics.sales_events.channel \nHAVING count(*) > %(count_1)s::INTEGER ORDER BY month, analytics.sales_events.channel \n LIMIT %(param_1)s::INTEGER",
+  "params": {
+    "date_trunc_1": "month",
+    "day_1": "2025-05-01",
+    "day_2": "2025-07-01",
+    "count_1": 0,
+    "param_1": 501
+  },
+  "columns": [
+    "channel",
+    "previous",
+    "current",
+    "delta",
+    "contribution_pct"
+  ],
+  "rows": [
+    {
+      "channel": "直播",
+      "previous": 37647823,
+      "current": 6832768,
+      "delta": -30815055,
+      "contribution_pct": 88.42
+    },
+    {
+      "channel": "门店",
+      "previous": 35882945,
+      "current": 34503476,
+      "delta": -1379469,
+      "contribution_pct": 3.96
+    },
+    {
+      "channel": "搜索",
+      "previous": 38392590,
+      "current": 37045525,
+      "delta": -1347065,
+      "contribution_pct": 3.87
+    },
+    {
+      "channel": "商城",
+      "previous": 37946376,
+      "current": 36638570,
+      "delta": -1307806,
+      "contribution_pct": 3.75
+    }
+  ],
+  "truncated": false,
+  "unit": "分",
+  "previous_start": "2025-05-01",
+  "summary": "2025年6月净销售额比上月减少 348,493.95 元，其中直播减少 308,150.55 元，占净变化的 88.42%。",
+  "totals": {
+    "previous": 149869734,
+    "current": 115020339,
+    "delta": -34849395,
+    "growth_pct": -23.25
+  },
+  "retries": 0
+}

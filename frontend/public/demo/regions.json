@@ -1,0 +1,47 @@
+{
+  "status": "ok",
+  "plan": {
+    "metric": "average_order_value",
+    "analysis": "query",
+    "start": "2025-01-01",
+    "end": "2026-01-01",
+    "group_by": [
+      "region"
+    ],
+    "region": null,
+    "channel": null
+  },
+  "sql": "SELECT analytics.paid_orders.region, round(avg(analytics.paid_orders.paid_fen), %(round_1)s::INTEGER) AS average_order_value \nFROM analytics.paid_orders \nWHERE analytics.paid_orders.day >= %(day_1)s::DATE AND analytics.paid_orders.day < %(day_2)s::DATE GROUP BY analytics.paid_orders.region \nHAVING count(*) > %(count_1)s::INTEGER ORDER BY analytics.paid_orders.region \n LIMIT %(param_1)s::INTEGER",
+  "params": {
+    "round_1": 2,
+    "day_1": "2025-01-01",
+    "day_2": "2026-01-01",
+    "count_1": 0,
+    "param_1": 501
+  },
+  "columns": [
+    "region",
+    "average_order_value"
+  ],
+  "rows": [
+    {
+      "region": "华东",
+      "average_order_value": 18979.35
+    },
+    {
+      "region": "华北",
+      "average_order_value": 19016.04
+    },
+    {
+      "region": "华南",
+      "average_order_value": 19007.24
+    },
+    {
+      "region": "西部",
+      "average_order_value": 18722.51
+    }
+  ],
+  "truncated": false,
+  "unit": "分",
+  "retries": 0
+}

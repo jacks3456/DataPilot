@@ -26,6 +26,10 @@ import {
 } from "lucide-react";
 import { Answer, presentation, names, cell } from "./model";
 
+const pages = process.env.NEXT_PUBLIC_PAGES === "1";
+const worker =
+  process.env.NEXT_PUBLIC_WORKER ||
+  "https://datapilot-query.jacks3456-datapilot.workers.dev";
 const Chart = dynamic(() => import("./Chart"), {
   ssr: false,
   loading: () => <div className="chart loading">加载图表…</div>,
@@ -202,14 +206,32 @@ export default function Page() {
     switchTo(id);
     update({ q, demo });
     try {
-      const r = await fetch("/api/" + (demo ? "examples/" + demo : "query"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: demo
-          ? undefined
-          : JSON.stringify({ question: q, session_id: base?.sid }),
-        signal: AbortSignal.timeout(70000),
-      });
+      const url = pages
+        ? demo
+          ? "/DataPilot/demo/" + demo + ".json"
+          : worker + "/api/query"
+        : "/api/" + (demo ? "examples/" + demo : "query");
+      const previous = [...prev].reverse().find((t) => t.a?.status === "ok")
+        ?.a?.plan;
+      const pending =
+        prev.at(-1)?.a?.status === "clarify" ? prev.at(-1)?.q : undefined;
+      const r = await fetch(
+        url,
+        pages && demo
+          ? {}
+          : {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: demo
+                ? undefined
+                : JSON.stringify(
+                    pages
+                      ? { question: q, previous, pending }
+                      : { question: q, session_id: base?.sid },
+                  ),
+              signal: AbortSignal.timeout(70000),
+            },
+      );
       const data = await r.json();
       if (!r.ok)
         throw new Error(
@@ -329,7 +351,8 @@ export default function Page() {
             <Database />
           </div>
           <div>
-            电商演示库<small>PostgreSQL · 只读</small>
+            电商演示库
+            <small>{pages ? "2025 年快照 · 只读" : "PostgreSQL · 只读"}</small>
           </div>
         </div>
       </aside>
@@ -452,7 +475,9 @@ export default function Page() {
               </div>
             </form>
             <div className="notice">
-              基于模拟电商数据 · AI 生成内容请结合 SQL 核实
+              {pages
+                ? "模拟数据 · 全站每日 50 次 · 问题会发送至 DeepSeek，请勿输入隐私信息"
+                : "基于模拟电商数据 · AI 生成内容请结合 SQL 核实"}
             </div>
           </div>
         </footer>
