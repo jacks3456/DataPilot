@@ -1,6 +1,7 @@
 export async function responseData(
   response: Response,
   progress: (message: string) => void,
+  append?: (text: string) => void,
 ) {
   if (
     !response.body ||
@@ -18,6 +19,7 @@ export async function responseData(
       for (const line of lines) {
         if (!line.trim()) continue;
         const event = JSON.parse(line);
+        if (event.delta) append?.(event.delta);
         if (event.progress) progress(event.progress);
         if (event.detail) throw Error(event.detail);
         if (event.result) return event.result;

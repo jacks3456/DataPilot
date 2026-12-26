@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import httpx
-from backend.app.main import PROMPT
+from backend.app.main import PROMPT, CHAT_PROMPT
 
 root = Path(__file__).parent
 account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
@@ -60,6 +60,7 @@ with httpx.Client(headers=headers, timeout=45) as client:
     modules["generated.mjs"] = (
         "export const prompt="
         + json.dumps(PROMPT)
+        + ";export const chatPrompt=" + json.dumps(CHAT_PROMPT)
         + ";\nexport const snapshot="
         + json.dumps((root / "data.json").read_text(), ensure_ascii=False)
         + ";"

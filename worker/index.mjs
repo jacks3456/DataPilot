@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { valid, reserve, execute } from "./query.mjs";
-import { prompt, snapshot } from "./generated.mjs";
+import { valid, reserve, execute, readChat } from "./query.mjs";
+import { prompt, chatPrompt, snapshot } from "./generated.mjs";
 
 const headers = {
   "access-control-allow-origin": "https://jacks3456.github.io",
@@ -36,9 +36,10 @@ export class Planner extends DurableObject {
       });
       return reply({ ready: total.rows[0].net_sales === 1727055078 });
     }
-    const { question, previous, pending } = await req.json();
+    const { question, previous, pending, context } = await req.json();
     if (
       typeof question !== "string" ||
+      (context !== undefined && (typeof context !== "string" || context.length > 2400)) ||
       !question.trim() ||
       question.length > 500 ||
       (previous && !valid(previous)) ||
@@ -60,12 +61,13 @@ export class Planner extends DurableObject {
           const send = (event) =>
             controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
           try {
-            send({ progress: "正在解析问题并生成查询计划…" });
+            send({ progress: "正在思考…" });
             const response = await this.answer(
               question,
               previous,
               pending,
               (message) => send({ progress: message }),
+              context, send,
             );
             const data = await response.json();
             send(response.ok ? { result: data } : { detail: data.detail });
@@ -84,7 +86,8 @@ export class Planner extends DurableObject {
     }
     return this.answer(question, previous, pending);
   }
-  async answer(question, previous, pending, progress = () => {}) {
+  async answer(question, previous, pending, progress = () => {}, context, send) {
+    const chat = context !== undefined;
     let stage = "connection";
     try {
       const response = await fetch(
@@ -99,22 +102,22 @@ export class Planner extends DurableObject {
           body: JSON.stringify({
             model: "deepseek-flash",
             thinking: { type: "disabled" },
-            response_format: { type: "json_object" },
+            ...(chat ? { stream: true } : { response_format: { type: "json_object" } }),
             temperature: 0,
-            max_tokens: 400,
+            max_tokens: chat ? 1200 : 400,
             messages: [
               {
                 role: "system",
                 content:
-                  prompt + "演示数据仅支持2025年。无年份的月份默认为2025年。",
+                  chat ? chatPrompt : prompt + "演示数据仅支持2025年。无年份的月份默认为2025年。",
               },
               {
                 role: "user",
-                content: JSON.stringify({ question, previous, pending }),
+                content: JSON.stringify({ question, previous, pending, context }),
               },
             ],
           }),
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(40000),
         },
       );
       if (!response.ok)
@@ -123,9 +126,12 @@ export class Planner extends DurableObject {
           502,
         );
       stage = "plan";
-      const { status, plan } = JSON.parse(
-        (await response.json()).choices[0].message.content,
-      );
+      const content = chat
+        ? await readChat(response.body, send)
+        : (await response.json()).choices[0].message.content;
+      if (chat && !content.startsWith("{"))
+        return reply({ status: "chat", message: content.replace(/^!/, "") });
+      const { status, plan } = JSON.parse(content);
       if (status !== "ok" || !valid(plan))
         return reply({
           status: "clarify",
@@ -156,7 +162,7 @@ export default {
         req.headers.get("origin") !== headers["access-control-allow-origin"]
       )
         return reply({}, 403);
-      if (Number(req.headers.get("content-length") || Infinity) > 4096)
+      if (Number(req.headers.get("content-length") || Infinity) > 16384)
         return reply({}, 413);
       try {
         await req.clone().json();

@@ -678,3 +678,18 @@ textarea::placeholder {
   max-width: 100%;
   overflow-wrap: anywhere;
 }
+
+.empty { overflow-y: auto; }
+.empty .log { flex: none; margin-top: auto; overflow: visible; }
+.empty footer { margin-bottom: auto; }
+.empty .welcome { margin: 32px auto 12px; }
+.welcome h1 { font-size: clamp(24px, 4vw, 34px); letter-spacing: -.04em; margin: 16px 0 8px; }
+.welcome p { color: var(--muted); margin: 0; }
+.workspace .wrap { max-width: 780px; }
+.starters { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin: 18px auto; }
+.starters button { border: 1px solid var(--edge); border-radius: 20px; padding: 9px 14px; color: var(--muted); font-size: 13px; }
+.starters button:hover { background: #f2f6fd; color: #2554bb; }
+.prose { white-space: pre-wrap; line-height: 1.85; font-size: 16px; overflow-wrap: anywhere; }
+.typing::after { content: "●"; color: #4372ec; margin-left: 4px; font-size: 12px; }
+textarea { field-sizing: content; min-height: 48px; max-height: 25vh; }
+header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

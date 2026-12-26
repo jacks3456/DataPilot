@@ -148,3 +148,26 @@ export function execute(db, plan) {
     summary,
   };
 }
+
+// Only forward prose. A plan must pass validation before reaching the browser.
+export async function readChat(body, send) {
+  let buffer = "", content = "";
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    const lines = (buffer + chunk).split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]" && content) return content;
+      for (const choice of JSON.parse(data).choices) {
+        const text = choice.delta.content || "";
+        const delta = content ? text : text.trimStart();
+        const first = !content;
+        content += delta;
+        if (delta && !content.startsWith("{"))
+          send({ delta: first ? delta.replace(/^!/, "") : delta });
+      }
+    }
+  }
+  throw Error("Incomplete response");
+}

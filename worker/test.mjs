@@ -84,3 +84,14 @@ test(
     }
   },
 );
+
+import { readChat } from "./query.mjs";
+test("stream prose but keep plans private", async () => {
+  for (const parts of [["!", "你好", "呀"], ["  {", "}"]]) {
+    const events = [];
+    const data = parts.map(content => "data: " + JSON.stringify({choices:[{delta:{content}}]}) + "\n\n").join("") + "data: [DONE]\n\n";
+    const result = await readChat(new Response(data).body, e => events.push(e.delta));
+    assert.equal(result, parts.join("").trim());
+    assert.equal(events.join(""), result.startsWith("{") ? "" : "你好呀");
+  }
+});
