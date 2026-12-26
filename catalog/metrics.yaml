@@ -1,0 +1,24 @@
+timezone: Asia/Shanghai
+dimensions: [day, channel, region]
+metrics:
+  net_sales:
+    name: 净销售额
+    aliases: [销售额]
+    description: 当期成功支付减当期成功退款，按事件日期统计
+    view: analytics.sales_events
+    aggregate: sum
+    column: amount_fen
+    unit: 分
+  paid_orders:
+    name: 支付订单数
+    view: analytics.paid_orders
+    aggregate: count
+    column: order_id
+    unit: 笔
+  average_order_value:
+    name: 客单价
+    description: 支付总金额除以支付订单数，未扣退款
+    view: analytics.paid_orders
+    aggregate: avg
+    column: paid_fen
+    unit: 分
