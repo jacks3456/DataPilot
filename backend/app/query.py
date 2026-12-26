@@ -15,6 +15,7 @@ Dimension = Literal["day", "week", "month", "region", "channel"]
 class Plan(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     metric: Literal["net_sales", "paid_orders", "average_order_value"]
+    analysis: Literal["query", "delta"] = "query"
     start: date
     end: date
     group_by: list[Dimension] = Field(max_length=3)
@@ -25,6 +26,12 @@ class Plan(BaseModel):
     def validate_range(self):
         if not 0 < (self.end - self.start).days <= 366:
             raise ValueError("invalid period")
+        if self.analysis == "delta":
+            if (self.metric == "average_order_value" or self.start.day != 1 or
+                    self.start.year < 2 or self.end.day != 1 or (self.end-self.start).days > 31
+                    or self.group_by not in (["channel"], ["region"])
+                    or getattr(self, self.group_by[0])):
+                raise ValueError("delta requires one full month and one unfiltered dimension")
         groups = set(self.group_by)
         if len(groups) != len(self.group_by) or len(groups & {"day", "week", "month"}) > 1:
             raise ValueError("invalid grouping")

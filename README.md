@@ -1,6 +1,32 @@
 # DataPilot
 
-中文电商数据分析 Agent，独立开发中。支持 DeepSeek 中文单轮查询、受约束的 SQL 编译和 PostgreSQL 只读执行。图表与多轮对话仍在规划中。详见[技术路线](docs/datapilot-plan.md)。
+中文电商数据分析 Agent，独立开发中。通过 LangGraph 编排 DeepSeek 查询规划、自动纠错和 PostgreSQL 只读分析。支持连续追问与月度差额归因。详见[技术路线](docs/datapilot-plan.md)。
+
+## 连续追问
+
+向 POST /api/query 发送以下第一条请求。将返回的 session_id 原样填入后两条，逐条发送。省略会话 ID 即开启新会话。
+
+~~~json
+{"question":"2025年6月净销售额比5月为什么下降？按渠道拆解贡献"}
+{"session_id":"<上次返回的 UUID>","question":"只看华东，按周展示"}
+{"session_id":"<上次返回的 UUID>","question":"换成华南"}
+~~~
+
+第一轮按同一条只读 SQL 汇总两个月的数据。示例库净销售额下降 348,493.95 元，其中直播减少 308,150.55 元。后两轮查询 6 月各周，周一为分桶标签，跨月周仅计入当月日期。
+
+~~~mermaid
+flowchart LR
+    planner[规划与校验] -->|有效| lookup[查询]
+    planner -->|环比| attribute[按渠道或地区拆解]
+    planner -->|计划格式错误| repair[反馈校验错误]
+    repair -->|最多一次| planner
+    planner -->|歧义或越权| stop[澄清或拒绝]
+~~~
+
+- 单进程内存保存最近成功的计划和一条待澄清问题。最多 512 个会话，30 分钟不活动或重启后失效。不要共享会话 ID。
+- retries 表示额外规划次数。数据库超时、无数据、权限拒绝不重试。二次校验失败返回 HTTP 502。
+- 环比限相邻完整自然月的净销售额或支付订单数。分组差额除以总差额得到贡献百分比，反向抵消可能产生负值或超过 100%。总差额为零时贡献为空，上月非正时增长率为空。单侧缺失分组补零，整月无记录则不推算。贡献仅解释数据变化的组成，无法证明商业因果。
+- 返回的 sql、params 对应底层聚合，rows 为归因计算后的分项，totals 为两期合计。该版本只适合本机演示。
 
 ## 本地复现
 
@@ -33,7 +59,7 @@ docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U datapilot_reader -d data
 
 ## 中文查询 API
 
-将 DEEPSEEK_API_KEY 写入根目录 .env，可用 DEEPSEEK_MODEL 覆盖默认 deepseek-flash。只在本机使用，接口没有用户鉴权。每次有效提问都会向 DeepSeek 发送问题及指标说明，按供应商计费。不要提交密钥或在问题里输入敏感信息。
+将 DEEPSEEK_API_KEY 写入根目录 .env，可用 DEEPSEEK_MODEL 覆盖默认 deepseek-flash。只在本机使用，接口没有用户鉴权。每次有效提问都会向 DeepSeek 发送问题、指标说明、上一份成功计划及待澄清问题，按供应商计费。不要提交密钥或在问题里输入敏感信息。
 
 ~~~sh
 python3 -m venv .venv
@@ -53,7 +79,7 @@ curl -sS http://127.0.0.1:8000/api/query -H 'Content-Type: application/json' \
 ~~~sh
 # 离线测试
 .venv/bin/python -m pytest -q backend/tests
-# 另跑演示库集成测试与三次付费模型调用
+# 另跑演示库集成测试与六轮付费模型请求（计划纠错可能增加调用）
 TEST_DB=1 TEST_LIVE=1 .venv/bin/python -m pytest -q backend/tests
 ~~~
 
