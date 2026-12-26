@@ -1,0 +1,36 @@
+name: DataPilot regression
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: datapilot
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 3s --health-timeout 3s --health-retries 20
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: datapilot
+      READER_PASSWORD: ci-only-reader
+      TEST_DB: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pip install -r backend/requirements.txt pytest
+      - run: PGPASSWORD=ci-only psql -U postgres -v ON_ERROR_STOP=1 -f db/01_demo.sql -f db/02_reader.sql -f evals/check.sql
+      - run: python -m pytest -q backend/tests
+      - run: python -m worker.export && node --test worker/test.mjs
+      - run: npm ci && npm run typecheck && npm test
+        working-directory: frontend

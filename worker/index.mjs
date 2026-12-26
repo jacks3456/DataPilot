@@ -1,0 +1,134 @@
+import { DurableObject } from "cloudflare:workers";
+import { valid, reserve, execute } from "./query.mjs";
+import { prompt, snapshot } from "./generated.mjs";
+
+const headers = {
+  "access-control-allow-origin": "https://jacks3456.github.io",
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "content-type",
+  "cache-control": "no-store",
+};
+const reply = (body, status = 200) => Response.json(body, { status, headers });
+export class Planner extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.db = ctx.storage.sql;
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS quota(day TEXT PRIMARY KEY,n INTEGER NOT NULL)",
+    );
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS daily(day TEXT,channel TEXT,region TEXT,net INTEGER,gross INTEGER,orders INTEGER)",
+    );
+    if (![...this.db.exec("SELECT 1 FROM daily LIMIT 1")].length) {
+      this.db.exec(
+        "INSERT INTO daily SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5 FROM json_each(?)",
+        snapshot,
+      );
+    }
+  }
+  async fetch(req) {
+    if (new URL(req.url).pathname === "/health") {
+      const total = execute(this.db, {
+        metric: "net_sales",
+        start: "2025-01-01",
+        end: "2026-01-01",
+        group_by: [],
+      });
+      return reply({ ready: total.rows[0].net_sales === 1727055078 });
+    }
+    const { question, previous, pending } = await req.json();
+    if (
+      typeof question !== "string" ||
+      !question.trim() ||
+      question.length > 500 ||
+      (previous && !valid(previous)) ||
+      (pending != null && (typeof pending !== "string" || pending.length > 500))
+    )
+      return reply({ detail: "输入无效" }, 400);
+    if (!this.env.DEEPSEEK_API_KEY)
+      return reply({ detail: "模型尚未配置" }, 503);
+    // Synchronous persistent reservation before any upstream request. Failures consume a slot.
+    if (!reserve(this.db, Date.now()))
+      return reply(
+        { detail: "今天的 50 次公共额度已用完，仍可查看四个示例。" },
+        429,
+      );
+    let stage = "connection";
+    try {
+      const response = await fetch(
+        "https://api.deepseek.com/chat/completions",
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            Authorization: "Bearer " + this.env.DEEPSEEK_API_KEY,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "deepseek-flash",
+            thinking: { type: "disabled" },
+            response_format: { type: "json_object" },
+            temperature: 0,
+            max_tokens: 400,
+            messages: [
+              {
+                role: "system",
+                content:
+                  prompt + "演示数据仅支持2025年。无年份的月份默认为2025年。",
+              },
+              {
+                role: "user",
+                content: JSON.stringify({ question, previous, pending }),
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(25000),
+        },
+      );
+      if (!response.ok)
+        return reply(
+          { detail: "模型服务响应异常", code: response.status },
+          502,
+        );
+      stage = "plan";
+      const { status, plan } = JSON.parse(
+        (await response.json()).choices[0].message.content,
+      );
+      if (status !== "ok" || !valid(plan))
+        return reply({
+          status: "clarify",
+          message:
+            "仅支持 2025 年的净销售额、支付订单数和客单价查询。请明确时间和指标。",
+        });
+      stage = "data";
+      return reply(execute(this.db, plan));
+    } catch (e) {
+      return reply(
+        { stage, kind: e.name, detail: "模型服务暂时不可用，请稍后重试。" },
+        502,
+      );
+    }
+  }
+}
+export default {
+  async fetch(req, env) {
+    const path = new URL(req.url).pathname;
+    if (req.method === "OPTIONS") return new Response(null, { headers });
+    if (path !== "/health" || req.method !== "GET") {
+      if (
+        path !== "/api/query" ||
+        req.method !== "POST" ||
+        req.headers.get("origin") !== headers["access-control-allow-origin"]
+      )
+        return reply({}, 403);
+      if (Number(req.headers.get("content-length") || Infinity) > 4096)
+        return reply({}, 413);
+      try {
+        await req.clone().json();
+      } catch {
+        return reply({}, 400);
+      }
+    }
+    return env.PLANNER.get(env.PLANNER.idFromName("global-v1")).fetch(req);
+  },
+};

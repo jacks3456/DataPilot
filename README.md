@@ -2,7 +2,36 @@
 
 中文电商数据分析 Agent，独立开发中。通过 LangGraph 编排 DeepSeek 查询规划、自动纠错和 PostgreSQL 只读分析。支持连续追问与月度差额归因。详见[技术路线](docs/datapilot-plan.md)。
 
-## Web 分析工作台
+**[打开在线演示](https://jacks3456.github.io/DataPilot/)** · [评测报告](evals/report.md) · [逐题结果](evals/results.json) · [部署说明](docs/deployment.md)
+
+## 在线体验
+
+打开年度销售趋势，点击「分析 2025 年 6 月销售下滑原因」，再点「只看华东，按周展示」。可以查看图表、明细和参数化 SQL。示例使用 10 万笔合成订单，归因只解释增减金额如何分布。
+
+| 环境 | 查询路径 | 限制 |
+|---|---|---|
+| 公开演示 | GitHub Pages → Cloudflare Worker → DeepSeek → Durable Object SQLite | 只读 2025 年日聚合快照。全站每天 50 次模型请求，北京时间零点重置。四个静态示例不计入额度 |
+| 本地完整版 | Next.js → FastAPI → LangGraph → DeepSeek → PostgreSQL | 支持一次自动纠错。需自行配置密钥，仅绑定本机 |
+
+公开版用浏览器传递前一轮计划，服务端只允许固定指标、分组和参数化查询。模型调用失败也计入额度。请勿输入私人数据。网页记录刷新后清空。
+
+## 自动化评测与性能
+
+固定测试集为 60 个会话、65 轮。40 个结果核对、10 个澄清或拒答、10 个安全用例通过。本机模型链路 P50 为 893.4 ms，P95 为 1318.4 ms。结果限于这一组模拟题，含重复月份变体。
+
+本地示例缓存只保存四个固定查询的结果，5 分钟过期，每次生成独立会话。每组 40 次串行请求，逐次清缓存的 P50/P95 为 29.41/34.51 ms，允许复用的 P50/P95 为 0.58/29.13 ms。第二组包含首次填充，不能据此推算模型请求加速倍数。
+
+在配置好本地环境后从根目录运行以下命令。持续集成默认只执行免费回归，真实模型评测需显式开启。
+
+~~~sh
+TEST_DB=1 .venv/bin/python -m pytest -q backend/tests
+.venv/bin/python -m evals.latency
+node --test worker/test.mjs
+# 付费调用，覆盖 evals/report.md 和 evals/results.json
+.venv/bin/python -m evals.benchmark --live
+~~~
+
+## 本地 Web 分析工作台
 
 按下文「本地复现」和「中文查询 API」启动数据库和 FastAPI 后，在第二个终端运行以下命令。推荐 Node.js 22.18+ 或 24。
 
@@ -12,7 +41,7 @@ npm ci
 npm run dev
 ~~~
 
-打开 [DataPilot 工作台](http://127.0.0.1:3000)。前端使用 Next.js、TypeScript 与 ECharts，通过同源 /api 路由访问本机 8000 端口。密钥只保存在后端。GitHub 上公开的是源码，Web 服务仅供本机使用。
+打开 [DataPilot 工作台](http://127.0.0.1:3000)。前端使用 Next.js、TypeScript 与 ECharts，通过同源 /api 路由访问本机 8000 端口。密钥只保存在后端。本地模式的服务仅绑定回环地址。
 
 - 打开首页或选择四个示例时，后端执行固定的只读查询，不消耗模型额度。输入问题或选择追问会调用 DeepSeek。
 - 从全年趋势开始，追问「分析 2025 年 6 月销售下滑原因」，再选择「只看华东，按周展示」。使用左上角按钮展开侧栏，切换示例或最近对话。
