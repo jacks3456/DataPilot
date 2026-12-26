@@ -11,7 +11,7 @@ export default function Chart({ answer: a }: { answer: Answer }) {
     const { mode, labels, numbers, delta } = presentation(a);
     const line = mode === "line",
       blue = "#3568ef",
-      unit = a.unit === "分" ? "元" : "笔";
+      unit = a.file ? a.unit : a.unit === "分" ? "元" : "笔";
     const chart = init(el.current!, undefined, { renderer: "svg" });
     const big = Math.max(...numbers.map(Math.abs)) >= 100000;
     const tick = (n: number) =>

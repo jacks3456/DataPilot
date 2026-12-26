@@ -93,3 +93,16 @@ def test_filter_grounding():
     assert fixed.plan.channel == "直播" and fixed.plan.group_by == []
     assert main.ground_filters("直播和商城销售额", decision).status == "unsupported"
     assert main.ground_filters("不含直播的销售额", decision).status == "unsupported"
+
+
+def test_stream_reuses_browser_plan(monkeypatch):
+    prior = dict(BASE, region="华东")
+    mock_model(monkeypatch, {"status":"ok", "plan":prior})
+    monkeypatch.setattr(main, "execute", lambda plan,engine: dict(status="ok", plan=plan, rows=[]))
+    monkeypatch.setattr(main,"database",lambda: None)
+    headers={"Accept":"application/x-ndjson"}
+    r=client.post("/api/query",json=dict(question="按渠道", previous=prior),headers=headers)
+    events=[json.loads(line) for line in r.text.splitlines()]
+    assert events[0]["progress"] and events[1]["progress"]
+    assert events[-1]["result"]["plan"]["region"]=="华东"
+    assert client.post("/api/query",json=dict(question="继续",previous={"sql":"select 1"}),headers=headers).status_code==422

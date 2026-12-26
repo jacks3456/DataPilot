@@ -634,3 +634,47 @@ textarea::placeholder {
     height: 190px;
   }
 }
+.filebtn {
+  margin-top: 9px;
+  background: white;
+  border: 1px solid var(--edge);
+  padding: 9px;
+  color: #344667;
+}
+.history-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px !important;
+}
+.history-title button {
+  font-size: 12px;
+  padding: 4px;
+}
+.history .nav span {
+  text-align: left;
+}
+.history .nav small {
+  display: block;
+  margin-left: 0;
+  font-size: 10px;
+}
+.actions button.attach {
+  background: #f3f6fc;
+  color: #46618a;
+  margin-right: 4px;
+}
+.actions button.attach:hover {
+  background: #e1eaff;
+}
+.filebtn:hover {
+  background: #eef3ff;
+}
+.meta {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.error {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

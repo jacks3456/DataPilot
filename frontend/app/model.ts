@@ -1,5 +1,13 @@
+import type { Spec } from "./files";
 export type Row = Record<string, string | number | null>;
 export type Answer = {
+  file?: {
+    spec?: Spec;
+    title: string;
+    period: string;
+    mode: "table" | "number" | "bar" | "line";
+    headers: string[];
+  };
   session_id: string;
   status: string;
   message?: string;
@@ -47,6 +55,10 @@ export function fmt(n: number, a: Answer) {
 }
 export function cell(row: Row, k: string, a: Answer) {
   const n = row[k];
+  if (a.file)
+    return typeof n === "number"
+      ? n.toLocaleString("zh-CN", { maximumFractionDigits: 6 }) + (a.unit || "")
+      : String(n ?? "—");
   return n === null
     ? "—"
     : typeof n === "string"
@@ -56,6 +68,14 @@ export function cell(row: Row, k: string, a: Answer) {
         : fmt(n, a);
 }
 export function presentation(a: Answer) {
+  if (a.file)
+    return {
+      ...a.file,
+      delta: false,
+      summary: a.summary || "",
+      labels: a.rows.map((r) => String(r.label ?? "")),
+      numbers: a.rows.map((r) => Number(r.value)),
+    };
   const { metric, group_by, start, end, analysis, region, channel } = a.plan;
   const label = names[metric],
     dim = group_by[0],

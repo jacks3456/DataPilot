@@ -4,6 +4,9 @@ import dynamic from "next/dynamic";
 import {
   PanelLeft,
   Plus,
+  Paperclip,
+  FileSpreadsheet,
+  Square,
   ArrowUp,
   Database,
   ChartSpline,
@@ -24,6 +27,9 @@ import {
   X,
   CalendarDays,
 } from "lucide-react";
+import { restore, save, remove, erase, type Turn, type Chat } from "./history";
+import { analyze, loadFile, prompts } from "./files";
+import { responseData } from "./stream";
 import { Answer, presentation, names, cell } from "./model";
 
 const pages = process.env.NEXT_PUBLIC_PAGES === "1";
@@ -45,8 +51,6 @@ const demos = [
   ["change", "销售下滑归因", "2025 年 6 月净销售额为什么下降？按渠道拆解。"],
 ];
 const icons = [ChartSpline, ChartColumn, MapPin, GitFork];
-type Turn = { q: string; a?: Answer; error?: string; demo?: string };
-type Chat = { id: string; title: string; sid?: string; turns: Turn[] };
 function Mark() {
   return (
     <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden>
@@ -58,11 +62,23 @@ function Mark() {
 }
 function exportData(a: Answer) {
   const content = [
-    a.columns.map((k) => names[k] || k),
+    a.file?.headers || a.columns.map((k) => names[k] || k),
     ...a.rows.map((r) => a.columns.map((k) => cell(r, k, a))),
   ];
   const csv = content
-    .map((row) => row.map((x) => '"' + x.replaceAll('"', '""') + '"').join(","))
+    .map((row) =>
+      row
+        .map(
+          (x) =>
+            '"' +
+            (a.file && /^[\s]*[=+@-]/.test(x) && !/^-[\d,.]+$/.test(x)
+              ? "'" + x
+              : x
+            ).replaceAll('"', '""') +
+            '"',
+        )
+        .join(","),
+    )
     .join("\r\n");
   const link = document.createElement("a");
   link.href = URL.createObjectURL(
@@ -76,13 +92,15 @@ function Result({ a }: { a: Answer }) {
   const [view, set] = useState("chart"),
     [copied, copy] = useState(false);
   const { title, mode, period, summary, delta } = presentation(a);
-  const sql = a.sql + "\n\n-- 绑定参数\n" + JSON.stringify(a.params, null, 2);
+  const sql = a.file
+    ? a.sql
+    : a.sql + "\n\n-- 绑定参数\n" + JSON.stringify(a.params, null, 2);
   const table = mode === "table";
   const tabs = (
     [
       ["chart", "图表", ChartSpline],
       ["table", "数据", Table2],
-      ["sql", "SQL", CodeXml],
+      ["sql", a.file ? "计算方式" : "SQL", CodeXml],
     ] as const
   ).slice(table ? 1 : 0);
   return (
@@ -117,7 +135,7 @@ function Result({ a }: { a: Answer }) {
           <CalendarDays />
           {period}
           <span />
-          单位：{a.unit === "分" ? "元" : "笔"}
+          {a.file ? "仅本机" : "单位：" + (a.unit === "分" ? "元" : "笔")}
           {delta && " / %"}
         </div>
         {view === "sql" ? (
@@ -139,8 +157,8 @@ function Result({ a }: { a: Answer }) {
             <table>
               <thead>
                 <tr>
-                  {a.columns.map((k) => (
-                    <th key={k}>{names[k] || k}</th>
+                  {a.columns.map((k, i) => (
+                    <th key={k}>{a.file?.headers[i] || names[k] || k}</th>
                   ))}
                 </tr>
               </thead>
@@ -177,6 +195,46 @@ export default function Page() {
   const [draft, edit] = useState(""),
     [busy, loading] = useState(false),
     [open, toggle] = useState(true);
+  const [progress, stage] = useState("正在连接…"),
+    [notice, warn] = useState(""),
+    [ready, init] = useState(false);
+  const picker = useRef<HTMLInputElement>(null),
+    request = useRef<AbortController | null>(null);
+  const storageError = () =>
+    warn(
+      "无法写入浏览器存储。请检查可用空间或隐私设置，当前数据可能在刷新后丢失。",
+    );
+  function commit(c: Chat) {
+    setChats((list) => [
+      c,
+      ...list.filter(
+        (x) => x.id !== c.id && !(x.turns.length === 1 && x.turns[0]?.demo),
+      ),
+    ]);
+    if (c.turns.length > 1 || !c.turns[0]?.demo)
+      void save(c).catch(storageError);
+  }
+  async function upload(file: File) {
+    loading(true);
+    warn("");
+    stage("正在本机解析文件…");
+    try {
+      const data = await loadFile(file);
+      const id = crypto.randomUUID();
+      commit({
+        id,
+        title: file.name,
+        updated: Date.now(),
+        file: data,
+        turns: [{ q: "文件概览 · " + file.name, a: analyze(data, "文件概览") }],
+      });
+      switchTo(id);
+    } catch (e) {
+      warn(e instanceof Error ? e.message : "无法读取文件，请检查格式。");
+    } finally {
+      loading(false);
+    }
+  }
   const started = useRef(false),
     input = useRef<HTMLTextAreaElement>(null),
     log = useRef<HTMLDivElement>(null);
@@ -193,19 +251,41 @@ export default function Page() {
     if (!q || busy) return;
     const id = demo ? crypto.randomUUID() : active,
       base = demo ? undefined : chat;
-    const title = demos.find((d) => d[0] === demo)?.[1] || base?.title || q;
+    const title = demos.find((d) => d[0] === demo)?.[1] || (base?.turns.length===1&&base.turns[0].demo?q:base?.title) || q;
     const prev = retry ? turns.slice(0, -1) : base?.turns || [];
+    const controller = new AbortController();
+    request.current = controller;
     const update = (turn: Turn, sid?: string) =>
-      setChats((list) => [
-        { id, title, sid: sid || base?.sid, turns: [...prev, turn] },
-        ...list.filter(
-          (c) => c.id !== id && !(c.turns.length === 1 && c.turns[0]?.demo),
-        ),
-      ]);
+      commit({
+        id,
+        title,
+        sid: sid || base?.sid,
+        turns: [...prev, turn],
+        file: base?.file,
+        updated: Date.now(),
+      });
     loading(true);
+    stage(
+      base?.file ? "正在本机计算…" : demo ? "正在读取演示数据…" : "正在连接…",
+    );
     switchTo(id);
-    update({ q, demo });
+    setChats((list) => [
+      {
+        id,
+        title,
+        file: base?.file,
+        updated: Date.now(),
+        turns: [...prev, { q, demo }],
+      },
+      ...list.filter((c) => c.id !== id),
+    ]);
     try {
+      if (base?.file) {
+        const prior = [...prev].reverse().find((t) => t.a?.file?.spec)?.a
+          ?.file?.spec;
+        update({ q, a: analyze(base.file, q, prior) });
+        return;
+      }
       const url = pages
         ? demo
           ? "/DataPilot/demo/" + demo + ".json"
@@ -221,18 +301,29 @@ export default function Page() {
           ? {}
           : {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/x-ndjson",
+              },
               body: demo
                 ? undefined
                 : JSON.stringify(
                     pages
                       ? { question: q, previous, pending }
-                      : { question: q, session_id: base?.sid },
+                      : {
+                          question: q,
+                          session_id: base?.sid,
+                          previous,
+                          pending,
+                        },
                   ),
-              signal: AbortSignal.timeout(70000),
+              signal: AbortSignal.any([
+                controller.signal,
+                AbortSignal.timeout(70000),
+              ]),
             },
       );
-      const data = await r.json();
+      const data = await responseData(r, stage);
       if (!r.ok)
         throw new Error(
           typeof data.detail === "string"
@@ -244,12 +335,14 @@ export default function Page() {
       update({
         q,
         demo,
-        error:
-          e instanceof Error && e.name === "Error"
+        error: controller.signal.aborted
+          ? "已停止等待。已发出的模型请求可能仍计入额度。"
+          : e instanceof Error && e.name === "Error"
             ? e.message
             : "未能获取结果，请确认 API 已启动后重试。",
       });
     } finally {
+      request.current = null;
       loading(false);
     }
   }
@@ -257,7 +350,15 @@ export default function Page() {
     if (!started.current) {
       started.current = true;
       toggle(innerWidth >= 800);
-      void send(demos[0][2], "trend");
+      void restore()
+        .then((list) => {
+          if (list.length) {
+            setChats(list);
+            select(list[0].id);
+          } else void send(demos[0][2], "trend");
+        })
+        .catch(storageError)
+        .finally(() => init(true));
     }
   }, []);
   useEffect(() => {
@@ -265,8 +366,9 @@ export default function Page() {
     if (node) node.scrollTop = node.scrollHeight;
   }, [active, chats]);
   const latest = last?.a;
-  const suggestions =
-    latest?.plan?.analysis === "delta"
+  const suggestions = chat?.file
+    ? prompts(chat.file)
+    : latest?.plan?.analysis === "delta"
       ? ["只看华东，按周展示", "换成按地区归因"]
       : ["按渠道对比", "只看华东地区", "分析 2025 年 6 月销售下滑原因"];
   useEffect(() => {
@@ -294,9 +396,17 @@ export default function Page() {
             <X />
           </button>
         </div>
-        <button className="new" disabled={busy} onClick={fresh}>
+        <button className="new" disabled={busy || !ready} onClick={fresh}>
           <Plus />
           新建分析
+        </button>
+        <button
+          className="filebtn"
+          disabled={busy || !ready}
+          onClick={() => picker.current?.click()}
+        >
+          <FileSpreadsheet />
+          导入数据文件
         </button>
         <h3>分析示例</h3>
         {demos.map(([id, name, q], i) => {
@@ -308,7 +418,7 @@ export default function Page() {
                 "nav " +
                 (turns.length === 1 && last?.demo === id ? "selected" : "")
               }
-              disabled={busy}
+              disabled={busy || !ready}
               onClick={() => send(q, id)}
             >
               <I />
@@ -317,7 +427,29 @@ export default function Page() {
           );
         })}
         <div className="separator" />
-        <h3>最近对话</h3>
+        <h3 className="history-title">
+          本机历史{" "}
+          <button
+            disabled={busy || !chats.length}
+            onClick={async () => {
+              if (
+                confirm(
+                  "清空本浏览器内的全部 DataPilot 对话、结果和导入数据？此操作无法撤销。",
+                )
+              ) {
+                try {
+                  await erase();
+                  setChats([]);
+                  fresh();
+                } catch {
+                  storageError();
+                }
+              }
+            }}
+          >
+            清空
+          </button>
+        </h3>
         <div className="history">
           {chats
             .filter((c) => c.turns.length > 1 || !c.turns[0]?.demo)
@@ -326,14 +458,35 @@ export default function Page() {
                 key={c.id}
                 className={"nav " + (active === c.id ? "selected" : "")}
               >
-                <button disabled={busy} onClick={() => switchTo(c.id)}>
-                  <MessageSquare />
-                  <span>{c.title}</span>
+                <button
+                  disabled={busy || !ready}
+                  onClick={() => switchTo(c.id)}
+                >
+                  {c.file ? <FileSpreadsheet /> : <MessageSquare />}
+                  <span title={c.title}>
+                    {c.title}
+                    <small>
+                      {new Date(c.updated).toLocaleString("zh-CN", {
+                        month: "numeric",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}{" "}
+                      · {c.turns.length} 条
+                    </small>
+                  </span>
                 </button>
                 <button
-                  disabled={busy}
-                  title="移除对话"
-                  onClick={() => {
+                  disabled={busy || !ready}
+                  title="删除本机记录"
+                  onClick={async () => {
+                    if (!confirm("删除这段对话和关联的本地数据？")) return;
+                    try {
+                      await remove(c.id);
+                    } catch {
+                      storageError();
+                      return;
+                    }
                     setChats((list) => list.filter((x) => x.id !== c.id));
                     if (c.id === active) fresh();
                   }}
@@ -351,8 +504,14 @@ export default function Page() {
             <Database />
           </div>
           <div>
-            电商演示库
-            <small>{pages ? "2025 年快照 · 只读" : "PostgreSQL · 只读"}</small>
+            {chat?.file ? "本地文件" : "电商演示库"}
+            <small>
+              {chat?.file
+                ? "仅当前浏览器"
+                : pages
+                  ? "2025 年快照 · 只读"
+                  : "PostgreSQL · 只读"}
+            </small>
           </div>
         </div>
       </aside>
@@ -371,7 +530,7 @@ export default function Page() {
           <button
             className="icon"
             title="新建分析"
-            disabled={busy}
+            disabled={busy || !ready}
             onClick={fresh}
           >
             <Plus />
@@ -379,11 +538,12 @@ export default function Page() {
         </header>
         <div className="log" ref={log}>
           <div className="wrap">
-            {!turns.length && (
+            {ready && !turns.length && (
               <div className="welcome">
                 <Mark />
                 <h1>想了解哪些数据？</h1>
-                <p>试试查询 2025 年的净销售额、支付订单数或客单价。</p>
+                <p>查询 2025 年电商数据，或导入自己的数据表。</p>
+                <button onClick={()=>picker.current?.click()}><Paperclip/>导入 CSV、TSV、Excel 或 JSON · 最大 5 MB<ArrowUpRight/></button>
                 {demos.map(([id, , q]) => (
                   <button key={id} onClick={() => send(q, id)}>
                     {q}
@@ -413,7 +573,7 @@ export default function Page() {
                   ) : !a ? (
                     <p className="loading">
                       <LoaderCircle />
-                      正在分析数据…
+                      {progress}
                     </p>
                   ) : a.status === "ok" ? (
                     <Result a={a} />
@@ -426,8 +586,25 @@ export default function Page() {
           </div>
         </div>
         <footer>
+          <input
+            type="file"
+            hidden
+            ref={picker}
+            accept=".xlsx,.csv,.tsv,.json"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void upload(f);
+            }}
+          />
           <div className="wrap">
-            {latest?.status === "ok" && (
+            {notice && (
+              <button className="error" onClick={() => warn("")}>
+                {notice} <X />
+              </button>
+            )}
+            {busy && !request.current && <small>{progress}</small>}
+            {!busy && (latest?.status === "ok" || chat?.file) && (
               <div className="chips">
                 {suggestions.map((q) => (
                   <button key={q} onClick={() => send(q)}>
@@ -450,9 +627,11 @@ export default function Page() {
                 maxLength={500}
                 onChange={(e) => edit(e.target.value)}
                 placeholder={
-                  turns.length
-                    ? "继续追问，或输入新的数据问题…"
-                    : "输入你的数据问题…"
+                  chat?.file
+                    ? "按列名提问，如“按地区统计销售额总和”"
+                    : turns.length
+                      ? "继续追问，或输入新的数据问题…"
+                      : "输入你的数据问题…"
                 }
                 aria-label="数据问题"
                 onKeyDown={(e) => {
@@ -467,17 +646,42 @@ export default function Page() {
                 }}
               />
               <div className="actions">
-                <ChartNoAxesCombined />
-                DeepSeek <span>Enter 发送</span>
-                <button aria-label="发送" disabled={!draft.trim() || busy}>
-                  <ArrowUp />
+                <button
+                  type="button"
+                  className="attach"
+                  title="导入 CSV、TSV、XLSX 或 JSON，最多 5 MB，仅保存在当前浏览器"
+                  aria-label="添加数据文件"
+                  disabled={!ready || busy}
+                  onClick={() => picker.current?.click()}
+                >
+                  <Paperclip />
                 </button>
+                <ChartNoAxesCombined />
+                {chat?.file ? "本地分析" : "DeepSeek"} <span>Enter 发送</span>
+                {busy && request.current ? (
+                  <button
+                    type="button"
+                    aria-label="停止等待"
+                    onClick={() => request.current?.abort()}
+                  >
+                    <Square />
+                  </button>
+                ) : (
+                  <button
+                    aria-label="发送"
+                    disabled={!ready || !draft.trim() || busy}
+                  >
+                    <ArrowUp />
+                  </button>
+                )}
               </div>
             </form>
             <div className="notice">
-              {pages
-                ? "模拟数据 · 全站每日 50 次 · 问题会发送至 DeepSeek，请勿输入隐私信息"
-                : "基于模拟电商数据 · AI 生成内容请结合 SQL 核实"}
+              {chat?.file
+                ? "文件仅在此浏览器处理并保存 · 支持分组、求和、均值、最值和行数"
+                : pages
+                  ? "模拟数据 · 全站每日 50 次 · 问题会发送至 DeepSeek，请勿输入隐私信息"
+                  : "基于模拟电商数据 · AI 生成内容请结合 SQL 核实"}
             </div>
           </div>
         </footer>

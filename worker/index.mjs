@@ -53,6 +53,38 @@ export class Planner extends DurableObject {
         { detail: "今天的 50 次公共额度已用完，仍可查看四个示例。" },
         429,
       );
+    if (req.headers.get("accept")?.includes("application/x-ndjson")) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start: async (controller) => {
+          const send = (event) =>
+            controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
+          try {
+            send({ progress: "正在解析问题并生成查询计划…" });
+            const response = await this.answer(
+              question,
+              previous,
+              pending,
+              (message) => send({ progress: message }),
+            );
+            const data = await response.json();
+            send(response.ok ? { result: data } : { detail: data.detail });
+            controller.close();
+          } catch (error) {
+            controller.error(error);
+          }
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          ...headers,
+          "content-type": "application/x-ndjson; charset=utf-8",
+        },
+      });
+    }
+    return this.answer(question, previous, pending);
+  }
+  async answer(question, previous, pending, progress = () => {}) {
     let stage = "connection";
     try {
       const response = await fetch(
@@ -101,6 +133,9 @@ export class Planner extends DurableObject {
             "仅支持 2025 年的净销售额、支付订单数和客单价查询。请明确时间和指标。",
         });
       stage = "data";
+      progress(
+        plan.analysis === "delta" ? "正在核对两期差额…" : "正在汇总查询结果…",
+      );
       return reply(execute(this.db, plan));
     } catch (e) {
       return reply(
