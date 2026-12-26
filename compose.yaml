@@ -5,6 +5,9 @@ services:
     environment:
       POSTGRES_DB: datapilot
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      READER_PASSWORD: ${READER_PASSWORD:?Set READER_PASSWORD}
+    ports:
+      - "127.0.0.1:55432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db:/docker-entrypoint-initdb.d:ro
