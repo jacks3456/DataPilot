@@ -387,7 +387,7 @@ export default function Page() {
           };
           const data = await requestPlan(
             profile ? "profile" : "query",
-            fileContext(d, prev),
+            fileContext(d, prev, q),
           );
           if (data?.kind === "semantic" && !profile) {
             const { context } = textCandidates(d, data.spec);

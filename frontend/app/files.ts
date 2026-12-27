@@ -430,7 +430,33 @@ export function calculate(d: Dataset, spec: Spec): Answer {
 }
 
 type Exchange = { q: string; a?: Answer; ai?: boolean };
-export function fileContext(d: Dataset, history: Exchange[]) {
+export function fileContext(d: Dataset, history: Exchange[], question = "") {
+  // Only report literal values already present in the question, never neighboring cells.
+  const hits = new Map<
+    string,
+    { sheet?: string; field: string; value: string }
+  >();
+  if (question)
+    for (const s of d.sheets ?? [d]) {
+      for (const row of s.rows)
+        row.forEach((value, i) => {
+          if (
+            value.length < 2 ||
+            value.length > question.length ||
+            !question.includes(value)
+          )
+            return;
+          const hit = {
+            sheet: d.sheets ? s.name : undefined,
+            field: s.keys[i],
+            value,
+          };
+          hits.set(JSON.stringify(hit), hit);
+        });
+    }
+  const exactMatches = [...hits.values()]
+    .sort((a, b) => b.value.length - a.value.length)
+    .slice(0, 10);
   const schema = d.sheets
     ? {
         schema: "每个计算计划使用精确工作表名和字段名。",
@@ -448,14 +474,19 @@ export function fileContext(d: Dataset, history: Exchange[]) {
       question: t.q,
       spec: t.a?.file?.spec,
       specs: t.a?.file?.specs,
-      lookup: t.a?.file?.title === "数据预览" ? t.a.params : undefined,
+      lookup:
+        t.a?.file && ["数据预览", "记录详情"].includes(t.a.file.title)
+          ? t.a.params
+          : undefined,
       clarification: t.a?.status === "clarify" ? t.a.message : undefined,
     }));
-  const encode = () => JSON.stringify({ ...schema, history: recent });
+  const encode = () =>
+    JSON.stringify({ ...schema, exactMatches, history: recent });
   while (recent.length > 1 && encode().length > 14000) recent.shift();
   if (encode().length > 14000 && schema.sheets) {
     const compact = JSON.stringify({
       schema: schema.schema,
+      exactMatches,
       sheets: schema.sheets.map((s) => ({
         sheet: s.sheet,
         rowCount: s.rowCount,
@@ -701,6 +732,32 @@ export function retrieveRows(
     ? s.rows.filter((r) => r[s.keys.indexOf(filter[0])] === filter[1])
     : s.rows;
   if (!matching.length) throw Error("没有符合条件的记录。");
+  if (filter && matching.length === 1 && fields.length > 1) {
+    const record = matching[0];
+    return {
+      ...metadata(s).base,
+      rows: fields.map((field) => ({
+        field,
+        content: record[s.keys.indexOf(field)] || "—",
+      })),
+      columns: ["field", "content"],
+      params: p,
+      summary: filter[0] + "「" + filter[1] + "」的详细信息。",
+      sql:
+        s.name +
+        " · " +
+        filter[0] +
+        " = " +
+        filter[1] +
+        "，精确匹配 1 条记录。",
+      file: {
+        title: "记录详情",
+        period: s.name,
+        mode: "table",
+        headers: ["字段", "内容"],
+      },
+    };
+  }
   const result = analyze(
     {
       ...s,

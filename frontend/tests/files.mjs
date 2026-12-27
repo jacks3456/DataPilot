@@ -275,3 +275,23 @@ test("text selection exposes only candidate values and preserves ties and eviden
     ),
   );
 });
+
+test("exact object details preserve similar names and keep adjacent values local", () => {
+  const d = dataset("private.xlsx", [
+    ["名称", "属性", "备注"],
+    ["星河", "甲", "private"],
+    ["星河组", "乙", "secret"],
+  ]);
+  const context = fileContext(d, [], "星河这个对象的具体要求");
+  assert.deepEqual(JSON.parse(context).exactMatches, [
+    { field: "名称", value: "星河" },
+  ]);
+  assert.doesNotMatch(context, /private|secret|星河组/);
+  const plan = { fields: [], filter: ["名称", "星河"] };
+  const a = retrieveRows(d, plan);
+  assert.equal(a.file.title, "记录详情");
+  assert.equal(a.rows[1].content, "甲");
+  const follow = fileContext(d, [{ q: "星河的详情", ai: true, a }], "还有呢");
+  assert.deepEqual(JSON.parse(follow).history[0].lookup, plan);
+  assert.doesNotMatch(follow, /private|secret/);
+});
