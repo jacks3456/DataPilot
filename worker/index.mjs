@@ -1,3 +1,4 @@
+import assets from "./assets.mjs";
 import { DurableObject } from "cloudflare:workers";
 import { valid, reserve, execute, readChat } from "./query.mjs";
 import { prompt, chatPrompt, snapshot } from "./generated.mjs";
@@ -153,13 +154,27 @@ export class Planner extends DurableObject {
 }
 export default {
   async fetch(req, env) {
-    const path = new URL(req.url).pathname;
+    const url = new URL(req.url);
+    const path = url.pathname;
+    if (req.method === "GET" || req.method === "HEAD") {
+      if (path === "/" || path === "/DataPilot")
+        return Response.redirect(new URL("/DataPilot/", url), 302);
+      const asset = assets.get(path.endsWith("/") ? path + "index.html" : path);
+      if (asset) return new Response(req.method === "HEAD" ? null : asset[0], {
+        headers: {
+          "content-type": asset[1] + "; charset=utf-8",
+          "x-content-type-options": "nosniff",
+          "cache-control": path.startsWith("/DataPilot/_next/static/")
+            ? "public, max-age=31536000, immutable" : "no-cache",
+        },
+      });
+    }
     if (req.method === "OPTIONS") return new Response(null, { headers });
     if (path !== "/health" || req.method !== "GET") {
       if (
         path !== "/api/query" ||
         req.method !== "POST" ||
-        req.headers.get("origin") !== headers["access-control-allow-origin"]
+        ![url.origin, headers["access-control-allow-origin"]].includes(req.headers.get("origin"))
       )
         return reply({}, 403);
       if (Number(req.headers.get("content-length") || Infinity) > 16384)

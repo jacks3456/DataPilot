@@ -1,0 +1,22 @@
+[Unit]
+Description=DataPilot offline evaluation
+After=datapilot-api.service postgresql.service nginx.service
+Requires=datapilot-api.service nginx.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+WorkingDirectory=/opt/datapilot
+EnvironmentFile=/etc/datapilot-db.env
+ExecStart=/opt/datapilot/venv/bin/python -m evals.internal
+StateDirectory=datapilot-eval
+StateDirectoryMode=0700
+TimeoutStartSec=120
+MemoryMax=128M
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+IPAddressDeny=any
+IPAddressAllow=localhost

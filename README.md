@@ -2,7 +2,7 @@
 
 中文电商数据分析 Agent，独立开发中。通过 LangGraph 编排 DeepSeek 查询规划、自动纠错和 PostgreSQL 只读分析。支持连续追问与月度差额归因。详见[技术路线](docs/datapilot-plan.md)。
 
-**[打开在线演示](https://jacks3456.github.io/DataPilot/)** · [评测报告](evals/report.md) · [逐题结果](evals/results.json) · [部署说明](docs/deployment.md)
+**[Cloudflare 在线演示](https://datapilot-query.jacks3456-datapilot.workers.dev/DataPilot/) · [GitHub Pages](https://jacks3456.github.io/DataPilot/)** · [评测报告](evals/report.md) · [逐题结果](evals/results.json) · [部署说明](docs/deployment.md)
 
 ## 在线体验
 
@@ -10,7 +10,7 @@
 
 | 环境 | 查询路径 | 限制 |
 |---|---|---|
-| 公开演示 | GitHub Pages → Cloudflare Worker → DeepSeek → Durable Object SQLite | 只读 2025 年日聚合快照。全站每天 50 次模型请求，北京时间零点重置。四个静态示例不计入额度 |
+| 公开演示 | Cloudflare 静态网页或 GitHub Pages → Cloudflare Worker → DeepSeek → Durable Object SQLite | 只读 2025 年日聚合快照。全站每天 50 次模型请求，北京时间零点重置。四个静态示例不计入额度 |
 | 本地完整版 | Next.js → FastAPI → LangGraph → DeepSeek → PostgreSQL | 支持一次自动纠错。需自行配置密钥，仅绑定本机 |
 
 公开版用浏览器传递前一轮计划，服务端只允许固定指标、分组和参数化查询。模型调用失败也计入额度。请勿输入私人数据。对话历史保存在当前浏览器，可在侧栏删除。

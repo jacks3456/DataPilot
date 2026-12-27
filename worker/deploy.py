@@ -66,6 +66,23 @@ with httpx.Client(headers=headers, timeout=45) as client:
         + ";"
     )
     files = {k: (k, v, "application/javascript+module") for k, v in modules.items()}
+    # Bundle only the public static export, never local env files or reports.
+    out = root.parent / "frontend" / "out"
+    if "/DataPilot/_next/" not in (out / "index.html").read_text():
+        raise SystemExit("Build frontend with NEXT_PUBLIC_PAGES=1 first")
+    imports, entries = [], []
+    types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css",
+             ".json": "application/json", ".txt": "text/plain"}
+    for i, path in enumerate(sorted(out.rglob("*"))):
+        if not path.is_file() or path.suffix not in types or path.is_symlink():
+            continue
+        name = f"asset{i}.bin"
+        files[name] = (name, path.read_bytes(), "application/octet-stream")
+        imports.append(f'import a{i} from "./{name}";')
+        asset_url = json.dumps("/DataPilot/" + path.relative_to(out).as_posix())
+        entries.append(f'[{asset_url}, [a{i}, "{types[path.suffix]}"]]')
+    assets = "\n".join(imports) + "\nexport default new Map([" + ",".join(entries) + "]);"
+    files["assets.mjs"] = ("assets.mjs", assets, "application/javascript+module")
     files["metadata"] = (None, json.dumps(meta), "application/json")
     check(client.put(url, files=files))
     check(

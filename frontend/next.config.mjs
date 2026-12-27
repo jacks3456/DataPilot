@@ -1,7 +1,7 @@
 const pages = process.env.NEXT_PUBLIC_PAGES === "1";
 export default {
   devIndicators: false,
-  ...(pages
+  ...(process.env.DATAPILOT_STATIC === '1' ? {output: 'export', trailingSlash: true} : pages
     ? { output: "export", basePath: "/DataPilot", trailingSlash: true }
     : {
         async rewrites() {
