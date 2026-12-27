@@ -101,3 +101,20 @@ def test_examples(monkeypatch):
         assert data["session_id"]
     assert data["totals"]["delta"] == -34849395
     assert client.post("/api/examples/unknown").status_code == 404
+
+
+def test_file_plan_api(monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.app import main
+    import httpx
+
+    def fake(url, **kwargs):
+        assert kwargs["json"]["messages"][0]["content"] == main.FILE_PROMPT
+        return httpx.Response(200, request=httpx.Request("POST",url),
+            json={"choices":[{"message":{"content":'{"kind":"clarify","message":"哪一列？"}'}}]})
+    monkeypatch.setenv("DEEPSEEK_API_KEY","fake")
+    monkeypatch.setattr(main.httpx,"post",fake)
+    with TestClient(main.app) as client:
+        body = {"file_task":"query","context":"{}","question":"哪个最高"}
+        assert client.post("/api/file-plan",json=body).json()["kind"] == "clarify"
+        assert client.post("/api/file-plan",json={**body,"file_task":"run"}).status_code == 422

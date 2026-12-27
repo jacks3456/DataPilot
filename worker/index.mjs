@@ -1,7 +1,7 @@
 import assets from "./assets.mjs";
 import { DurableObject } from "cloudflare:workers";
 import { valid, reserve, execute, readChat } from "./query.mjs";
-import { prompt, chatPrompt, snapshot } from "./generated.mjs";
+import { prompt, chatPrompt, filePrompt, snapshot } from "./generated.mjs";
 
 const headers = {
   "access-control-allow-origin": "https://jacks3456.github.io",
@@ -37,10 +37,19 @@ export class Planner extends DurableObject {
       });
       return reply({ ready: total.rows[0].net_sales === 1727055078 });
     }
-    const { question, previous, pending, context } = await req.json();
+    const { question, previous, pending, context, file_task } =
+      await req.json();
+    const file = new URL(req.url).pathname === "/api/file-plan";
+    if (
+      file &&
+      (!["profile", "query"].includes(file_task) || typeof context !== "string")
+    )
+      return reply({ detail: "文件分析参数无效" }, 400);
     if (
       typeof question !== "string" ||
-      (context !== undefined && (typeof context !== "string" || context.length > 2400)) ||
+      (context !== undefined &&
+        (typeof context !== "string" ||
+          context.length > (file ? 14000 : 2400))) ||
       !question.trim() ||
       question.length > 500 ||
       (previous && !valid(previous)) ||
@@ -55,6 +64,16 @@ export class Planner extends DurableObject {
         { detail: "今天的 50 次公共额度已用完，仍可查看四个示例。" },
         429,
       );
+    if (file)
+      return this.answer(
+        question,
+        undefined,
+        undefined,
+        undefined,
+        context,
+        undefined,
+        file_task,
+      );
     if (req.headers.get("accept")?.includes("application/x-ndjson")) {
       const encoder = new TextEncoder();
       const stream = new ReadableStream({
@@ -68,7 +87,8 @@ export class Planner extends DurableObject {
               previous,
               pending,
               (message) => send({ progress: message }),
-              context, send,
+              context,
+              send,
             );
             const data = await response.json();
             send(response.ok ? { result: data } : { detail: data.detail });
@@ -87,8 +107,16 @@ export class Planner extends DurableObject {
     }
     return this.answer(question, previous, pending);
   }
-  async answer(question, previous, pending, progress = () => {}, context, send) {
-    const chat = context !== undefined;
+  async answer(
+    question,
+    previous,
+    pending,
+    progress = () => {},
+    context,
+    send,
+    task,
+  ) {
+    const chat = !task && context !== undefined;
     let stage = "connection";
     try {
       const response = await fetch(
@@ -103,18 +131,30 @@ export class Planner extends DurableObject {
           body: JSON.stringify({
             model: "deepseek-flash",
             thinking: { type: "disabled" },
-            ...(chat ? { stream: true } : { response_format: { type: "json_object" } }),
+            ...(chat
+              ? { stream: true }
+              : { response_format: { type: "json_object" } }),
             temperature: 0,
-            max_tokens: chat ? 1200 : 400,
+            max_tokens: task ? 1000 : chat ? 1200 : 400,
             messages: [
               {
                 role: "system",
-                content:
-                  chat ? chatPrompt : prompt + "演示数据仅支持2025年。无年份的月份默认为2025年。",
+                content: task
+                  ? filePrompt
+                  : chat
+                    ? chatPrompt
+                    : prompt +
+                      "演示数据仅支持2025年。无年份的月份默认为2025年。",
               },
               {
                 role: "user",
-                content: JSON.stringify({ question, previous, pending, context }),
+                content: JSON.stringify({
+                  task,
+                  question,
+                  previous,
+                  pending,
+                  context,
+                }),
               },
             ],
           }),
@@ -132,6 +172,7 @@ export class Planner extends DurableObject {
         : (await response.json()).choices[0].message.content;
       if (chat && !content.startsWith("{"))
         return reply({ status: "chat", message: content.replace(/^!/, "") });
+      if (task) return reply(JSON.parse(content));
       const { status, plan } = JSON.parse(content);
       if (status !== "ok" || !valid(plan))
         return reply({
@@ -160,24 +201,31 @@ export default {
       if (path === "/" || path === "/DataPilot")
         return Response.redirect(new URL("/DataPilot/", url), 302);
       const asset = assets.get(path.endsWith("/") ? path + "index.html" : path);
-      if (asset) return new Response(req.method === "HEAD" ? null : asset[0], {
-        headers: {
-          "content-type": asset[1] + "; charset=utf-8",
-          "x-content-type-options": "nosniff",
-          "cache-control": path.startsWith("/DataPilot/_next/static/")
-            ? "public, max-age=31536000, immutable" : "no-cache",
-        },
-      });
+      if (asset)
+        return new Response(req.method === "HEAD" ? null : asset[0], {
+          headers: {
+            "content-type": asset[1] + "; charset=utf-8",
+            "x-content-type-options": "nosniff",
+            "cache-control": path.startsWith("/DataPilot/_next/static/")
+              ? "public, max-age=31536000, immutable"
+              : "no-cache",
+          },
+        });
     }
     if (req.method === "OPTIONS") return new Response(null, { headers });
     if (path !== "/health" || req.method !== "GET") {
       if (
-        path !== "/api/query" ||
+        !["/api/query", "/api/file-plan"].includes(path) ||
         req.method !== "POST" ||
-        ![url.origin, headers["access-control-allow-origin"]].includes(req.headers.get("origin"))
+        ![url.origin, headers["access-control-allow-origin"]].includes(
+          req.headers.get("origin"),
+        )
       )
         return reply({}, 403);
-      if (Number(req.headers.get("content-length") || Infinity) > 16384)
+      if (
+        Number(req.headers.get("content-length") || Infinity) >
+        (path === "/api/file-plan" ? 65536 : 16384)
+      )
         return reply({}, 413);
       try {
         await req.clone().json();

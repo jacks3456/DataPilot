@@ -76,3 +76,66 @@ test("stream decodes split UTF-8 and stops on errors", async () => {
     /超时/,
   );
 });
+
+import { calculate, fileContext, fileReport } from "../app/files.ts";
+test("AI sees column profiles and previous AI plans, no raw rows or local questions", () => {
+  const spec = {
+    metric: "金额",
+    group: "地区",
+    op: "总和",
+    order: "desc",
+    limit: 1,
+  };
+  const answer = calculate(doc, spec);
+  assert.deepEqual(answer.rows, [{ label: "华东", value: 1300 }]);
+  const ctx = fileContext(doc, [
+    { q: "仅本地", a: answer },
+    { q: "销售冠军", a: answer, ai: true },
+  ]);
+  assert.doesNotMatch(ctx, /华东|华南|仅本地|1300|2025-01-02|销售.csv/);
+  assert.deepEqual(JSON.parse(ctx).history[0].spec, spec);
+  assert.equal(JSON.parse(ctx).columns[2].missing, 1);
+});
+test("file plans reject unknown fields, invalid operations, unsafe filters and bad grain", () => {
+  const spec = { metric: "金额", group: "地区", op: "总和" };
+  for (const patch of [
+    { group: "城市" },
+    { op: "eval" },
+    { filter: ["省份", "江苏"] },
+    { grain: "月" },
+    { order: "unsorted" },
+    { limit: 2 },
+    { limit: -1 },
+  ]) {
+    assert.throws(() => calculate(doc, { ...spec, ...patch }));
+  }
+  assert.equal(
+    calculate(doc, { metric: "产品", group: "", op: "去重数" }).rows[0].value,
+    2,
+  );
+});
+test("file reports keep the baseline and scoped follow-ups separate", () => {
+  const a = calculate(doc, {
+    metric: "金额",
+    group: "日期",
+    grain: "月",
+    op: "平均值",
+    filter: ["地区", "华东"],
+  });
+  assert.deepEqual(a.rows, [{ label: "2025-01", value: 650 }]);
+  const report = fileReport(doc, [{ q: "华东呢", a }]);
+  assert.match(report, /合计 1,600/);
+  assert.match(report, /地区 = 华东/);
+  assert.match(report, /2025-01   650/);
+  assert.match(report, /月度峰值 2025-01/);
+});
+test("explicit monthly follow-up replaces stale dimension only with a unique date", () => {
+  const spec = { metric: "金额", group: "地区", grain: "月", op: "总和" };
+  const a = calculate(doc, spec, "那换成每个月呢？");
+  assert.equal(a.file.spec.group, "日期");
+  assert.deepEqual(
+    a.rows.map((r) => r.value),
+    [1300, 300],
+  );
+  assert.throws(() => calculate(doc, spec, "按地区和每个月统计"));
+});

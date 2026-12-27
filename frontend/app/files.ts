@@ -14,6 +14,8 @@ export type Spec = {
   op: string;
   filter?: [string, string];
   grain?: string;
+  order?: string;
+  limit?: number;
 };
 const text = (v: unknown) =>
   v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? "").trim();
@@ -124,32 +126,7 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
     keys = d.keys;
   const preview = /预览|明细|前\s*\d+\s*行/.test(q),
     profile = /概览|缺失|概况|列名|字段/.test(q);
-  const plan = {
-    metric: "value",
-    analysis: "file",
-    group_by: [] as string[],
-    start: "",
-    end: "",
-  };
-  const base = {
-    status: "ok",
-    session_id: "",
-    unit: "",
-    retries: 0,
-    truncated: false,
-    params: {},
-    plan,
-    sql: "",
-    rows: [] as Row[],
-    columns: [] as string[],
-  };
-  const info =
-    d.name +
-    " · " +
-    d.rows.length.toLocaleString() +
-    " 行 · " +
-    keys.length +
-    " 列";
+  const { base, info } = metadata(d);
   if (preview || profile) {
     const n = Math.min(Number(q.match(/前\s*(\d+)/)?.[1] || 20), 500);
     const rows = preview
@@ -234,11 +211,13 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
     !/只看|取消筛选|全部/.test(q)
   )
     throw Error("请指定列名和分析方式，例如“" + prompts(d)[0] + "”。");
-  const dateGrain = grain && !(groupKey && !d.dates.includes(groupKey)) ? grain : undefined;
+  const dateGrain =
+    grain && !(groupKey && !d.dates.includes(groupKey)) ? grain : undefined;
   const group = dateGrain
     ? longest(d.dates) || d.dates[0]
     : groupKey || (/整体|不分组|全部数据/.test(q) ? "" : prior?.group || "");
-  if (dateGrain && !group) throw Error("按时间统计需要日期列，例如 2025-06-01。");
+  if (dateGrain && !group)
+    throw Error("按时间统计需要日期列，例如 2025-06-01。");
   const spec: Spec = {
     metric:
       metric || prior?.metric || (d.numeric.length === 1 ? d.numeric[0] : ""),
@@ -247,11 +226,87 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
     op: op || (metric ? "总和" : prior?.op || "行数"),
     grain: dateGrain || (!groupKey && group ? prior?.grain : undefined),
   };
+  return calculate(d, spec);
+}
+
+function metadata(d: Dataset) {
+  const keys = d.keys;
+  const plan = {
+    metric: "value",
+    analysis: "file",
+    group_by: [] as string[],
+    start: "",
+    end: "",
+  };
+  const base = {
+    status: "ok",
+    session_id: "",
+    unit: "",
+    retries: 0,
+    truncated: false,
+    params: {},
+    plan,
+    sql: "",
+    rows: [] as Row[],
+    columns: [] as string[],
+  };
+  const info =
+    d.name +
+    " · " +
+    d.rows.length.toLocaleString() +
+    " 行 · " +
+    keys.length +
+    " 列";
+  return { base, info };
+}
+
+export function calculate(d: Dataset, spec: Spec, question = ""): Answer {
+  const keys = d.keys;
+  const { base, info } = metadata(d);
+  if (!spec || typeof spec !== "object") throw Error("未收到有效计划。");
+  // Resolve explicit time regrouping only when the date column is unambiguous.
+  const period = question.match(/(?:每个?|按|逐)(年|月|日|天)/)?.[1];
+  if (
+    period &&
+    d.dates.length === 1 &&
+    (!spec.group || !question.includes(spec.group))
+  ) {
+    spec = {
+      ...spec,
+      group: d.dates[0],
+      grain: period === "天" ? "日" : period,
+    };
+  }
+  const { group, filter, grain, order, limit } = spec;
+  if (
+    typeof spec.metric !== "string" ||
+    !["总和", "平均值", "最大值", "最小值", "行数", "去重数"].includes(
+      spec.op,
+    ) ||
+    (group !== "" && !keys.includes(group)) ||
+    (grain &&
+      (!d.dates.includes(group) || !["年", "月", "日"].includes(grain))) ||
+    (filter != null &&
+      (!Array.isArray(filter) ||
+        filter.length !== 2 ||
+        !keys.includes(filter[0]) ||
+        typeof filter[1] !== "string")) ||
+    (order && !["asc", "desc"].includes(order)) ||
+    (limit != null &&
+      (!Number.isInteger(limit) ||
+        limit < 0 ||
+        limit > 100 ||
+        (limit > 0 && (!order || !group)))) ||
+    (order && !group)
+  )
+    throw Error("分析计划超出支持范围，请确认列名、分组和筛选条件。");
+  const distinct = spec.op === "去重数";
   const count = spec.op === "行数",
     i = keys.indexOf(spec.metric),
     g = keys.indexOf(group);
-  if (!count && !d.numeric.includes(spec.metric))
+  if (!count && !(distinct ? keys : d.numeric).includes(spec.metric))
     throw Error("请指定数值列：" + (d.numeric.join("、") || "未识别到数值列"));
+  const codes = new Map<string, number>();
   const buckets = new Map<string, number[]>();
   for (const r of d.rows) {
     if (filter && r[keys.indexOf(filter[0])] !== filter[1]) continue;
@@ -264,15 +319,19 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
         .join("-");
     }
     if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key)!.push(count ? 1 : numeric(r[i]));
+    if (distinct && !codes.has(r[i])) codes.set(r[i], codes.size);
+    buckets
+      .get(key)!
+      .push(count ? 1 : distinct ? codes.get(r[i])! : numeric(r[i]));
   }
   if (!buckets.size)
     throw Error("没有匹配的有效数据。可输入“取消筛选”或更换条件。");
   const rows: Row[] = [];
   for (const [label, vals] of buckets) {
     const sum = vals.reduce((x, y) => x + y, 0);
-    const val =
-      spec.op === "平均值"
+    const val = distinct
+      ? new Set(vals).size
+      : spec.op === "平均值"
         ? sum / vals.length
         : spec.op === "最大值"
           ? Math.max(...vals)
@@ -284,6 +343,13 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
   }
   const time = d.dates.includes(group);
   if (time) rows.sort((a, b) => String(a.label).localeCompare(String(b.label)));
+  if (order)
+    rows.sort(
+      (a, b) =>
+        (Number(a.value) - Number(b.value)) * (order === "asc" ? 1 : -1),
+    );
+  const totalGroups = rows.length;
+  if (limit) rows.splice(limit);
   const title =
     (group ? "按" + (spec.grain || group) + " · " : "") +
     (count ? "" : spec.metric) +
@@ -294,20 +360,35 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
   const details =
     (filter ? filter.join(" = ") + " · " : "") +
     "共 " +
-    rows.length +
+    totalGroups +
     " 组，" +
+    (order
+      ? (order === "asc" ? "升序" : "降序") +
+        (limit ? "前 " + limit + " 组" : "") +
+        "，"
+      : "") +
     (count ? "统计所有匹配行。" : "计算时跳过空值。");
-  const top=rows.reduce((a,b)=>Number(a.value)>=Number(b.value)?a:b)
-  const highlight=group && rows.length>1
-    ? String(top.label)+" 的"+headers[1]+"最高，为 "+Number(top.value).toLocaleString("zh-CN",{maximumFractionDigits:6})+"。"
-    : ""
+  const top = rows.reduce((a, b) =>
+    Number(a.value) >= Number(b.value) ? a : b,
+  );
+  const highlight =
+    group && rows.length > 1 && order !== "asc"
+      ? String(top.label) +
+        " 的" +
+        headers[1] +
+        "最高，为 " +
+        Number(top.value).toLocaleString("zh-CN", {
+          maximumFractionDigits: 6,
+        }) +
+        "。"
+      : "";
   return {
     ...base,
     unit: count ? "行" : "",
     columns: group ? ["label", "value"] : ["value"],
     rows: rows.slice(0, 500),
     truncated: rows.length > 500,
-    summary: highlight+details,
+    summary: highlight + details,
     sql: "本地计算 · " + title + "\n" + details,
     params: spec,
     file: {
@@ -318,10 +399,160 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
         ? "number"
         : rows.length > 100
           ? "table"
-          : time
+          : time && !order
             ? "line"
             : "bar",
       headers,
     },
   };
+}
+
+type Exchange = { q: string; a?: Answer; ai?: boolean };
+export function fileContext(d: Dataset, history: Exchange[]) {
+  const columns = analyze(d, "概览").rows;
+  const recent = history
+    .filter((t) => t.ai && t.a)
+    .slice(-5)
+    .map((t) => ({
+      question: t.q,
+      spec: t.a?.file?.spec,
+      clarification: t.a?.status === "clarify" ? t.a.message : undefined,
+    }));
+  const encode = () =>
+    JSON.stringify({ rowCount: d.rows.length, columns, history: recent });
+  while (recent.length > 1 && encode().length > 14000) recent.shift();
+  if (encode().length > 14000)
+    throw Error("字段描述过长，请减少列数或缩短列名。");
+  return encode();
+}
+
+export function fileReport(d: Dataset, history: Exchange[]): string {
+  const fields = analyze(d, "概览").rows;
+  const fmt = (x: unknown) =>
+    Number(x).toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+  const lines = [
+    d.name + " · 数据分析报告",
+    new Date().toLocaleString("zh-CN"),
+    "",
+    "01   数据质量",
+    d.rows.length +
+      " 行 · " +
+      fields.length +
+      " 列 · " +
+      fields.reduce((n, f) => n + Number(f.missing), 0) +
+      " 个空值",
+    ...fields.map(
+      (f) =>
+        f.field +
+        "（" +
+        f.type +
+        "）  缺失 " +
+        f.missing +
+        "，非空去重 " +
+        f.unique,
+    ),
+  ];
+  const profile = history.findLast((t) => t.a?.status === "profile")?.a
+    ?.message;
+  if (profile) lines.push("", "AI 字段解读（推断，需核实）", profile);
+  lines.push("", "02   全表指标概览");
+  const metrics = d.numeric.filter(
+    (k) => !/(id$|编号|编码|序号|电话|手机|邮编|证件)/i.test(k),
+  );
+  if (!metrics.length) lines.push("没有适合自动汇总的数值列。");
+  for (const metric of metrics) {
+    const index = d.keys.indexOf(metric);
+    const values = d.rows
+      .map((r) => r[index])
+      .filter(Boolean)
+      .map(numeric);
+    const sum = values.reduce((a, b) => a + b, 0);
+    lines.push(
+      metric +
+        "   有效 " +
+        values.length +
+        " 项，合计 " +
+        fmt(sum) +
+        "，均值 " +
+        fmt(sum / values.length) +
+        "，范围 " +
+        fmt(Math.min(...values)) +
+        " 至 " +
+        fmt(Math.max(...values)),
+    );
+  }
+  const dimension = fields.find(
+    (f) =>
+      f.type === "文本" &&
+      Number(f.unique) > 1 &&
+      Number(f.unique) <= 30 &&
+      Number(f.unique) < d.rows.length,
+  );
+  const metric = metrics[0];
+  if (metric && dimension) {
+    const group = String(dimension.field);
+    const top = calculate(d, {
+      metric,
+      group,
+      op: "总和",
+      order: "desc",
+      limit: 3,
+    });
+    lines.push(
+      "",
+      "按" + group + "汇总" + metric + " · 前三组",
+      ...top.rows.map((r) => r.label + "   " + fmt(r.value)),
+    );
+  }
+  if (metric && d.dates.length) {
+    const trend = calculate(d, {
+      metric,
+      group: d.dates[0],
+      op: "总和",
+      grain: "月",
+    });
+    const points = trend.rows.filter((r) => r.label !== "(空)");
+    if (points.length && !trend.truncated) {
+      const peak = points.reduce((a, b) =>
+        Number(a.value) >= Number(b.value) ? a : b,
+      );
+      lines.push(
+        "",
+        "按" +
+          d.dates[0] +
+          "汇总" +
+          metric +
+          " · 月度峰值 " +
+          peak.label +
+          "（" +
+          fmt(peak.value) +
+          "）",
+        ...points.slice(-12).map((r) => r.label + "   " + fmt(r.value)),
+      );
+    }
+  }
+  const queries = history.filter((t) => t.a?.file?.spec);
+  lines.push("", "03   对话分析结果（最近 10 次）");
+  if (!queries.length) lines.push("尚未执行专项查询。");
+  for (const t of queries.slice(-10)) {
+    const a = t.a!;
+    lines.push(
+      "",
+      t.q,
+      a.file!.title + " · " + a.summary,
+      ...a.rows
+        .slice(0, 10)
+        .map((r) => (r.label == null ? "" : r.label + "   ") + fmt(r.value)),
+      ...(a.rows.length > 10 || a.truncated ? ["仅展示前 10 项。"] : []),
+    );
+  }
+  lines.push(
+    "",
+    "04   口径与建议",
+    "全表统计不继承对话筛选。数值统计跳过空值，合计仅供可加指标参考。" +
+      (fields.some((f) => Number(f.missing) > 0)
+        ? "建议先核对缺失记录，再比较各组。"
+        : "建议结合业务主键检查重复记录。"),
+  );
+  return lines.join("\n");
 }

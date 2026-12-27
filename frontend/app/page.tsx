@@ -28,7 +28,14 @@ import {
   CalendarDays,
 } from "lucide-react";
 import { restore, save, remove, erase, type Turn, type Chat } from "./history";
-import { analyze, loadFile, prompts } from "./files";
+import {
+  analyze,
+  loadFile,
+  prompts,
+  calculate,
+  fileContext,
+  fileReport,
+} from "./files";
 import { responseData } from "./stream";
 import { Answer, presentation, names, cell } from "./model";
 
@@ -189,12 +196,36 @@ function Result({ a }: { a: Answer }) {
     </>
   );
 }
+function printReport(body: string) {
+  const win = window.open("", "_blank");
+  if (!win) return alert("请允许弹窗后再打印，或使用 TXT 下载。");
+  win.opener = null;
+  win.document.title = "DataPilot 数据分析报告";
+  const page = win.document.createElement("main");
+  page.style.cssText =
+    "margin:40px auto;max-width:760px;white-space:pre-wrap;overflow-wrap:anywhere;font:15px/1.8 system-ui;color:#173158";
+  page.textContent = body;
+  win.document.body.append(page);
+  win.print();
+}
+function downloadReport(body: string) {
+  const url = URL.createObjectURL(
+    new Blob(["\uFEFF", body], { type: "text/plain;charset=utf-8" }),
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "DataPilot-分析报告.txt";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 export default function Page() {
   const [chats, setChats] = useState<Chat[]>([]),
     [active, select] = useState("");
   const [draft, edit] = useState(""),
     [busy, loading] = useState(false),
     [open, toggle] = useState(true);
+  const [aiChat, enableAI] = useState("");
   const [partial, write] = useState("");
   const [progress, stage] = useState("正在连接…"),
     [notice, warn] = useState(""),
@@ -242,18 +273,28 @@ export default function Page() {
   const chat = chats.find((c) => c.id === active);
   const turns = chat?.turns || [],
     last = turns.at(-1);
+  const useAI = !!chat?.file && aiChat === active;
   function switchTo(id: string) {
+    if (id !== active) enableAI("");
     select(id);
     edit("");
     if (innerWidth < 800) toggle(false);
   }
-  async function send(q: string, demo?: string, retry = false) {
+  async function send(
+    q: string,
+    demo?: string,
+    retry = false,
+    profile = false,
+  ) {
     q = q.trim();
     if (!q || busy || !ready) return;
     write("");
     const id = demo ? crypto.randomUUID() : active,
       base = demo ? undefined : chat;
-    const title = demos.find((d) => d[0] === demo)?.[1] || (base?.turns.length===1&&base.turns[0].demo?q:base?.title) || q;
+    const title =
+      demos.find((d) => d[0] === demo)?.[1] ||
+      (base?.turns.length === 1 && base.turns[0].demo ? q : base?.title) ||
+      q;
     const prev = retry ? turns.slice(0, -1) : base?.turns || [];
     const controller = new AbortController();
     request.current = controller;
@@ -283,9 +324,105 @@ export default function Page() {
     ]);
     try {
       if (base?.file) {
-        const prior = [...prev].reverse().find((t) => t.a?.file?.spec)?.a
-          ?.file?.spec;
-        update({ q, a: analyze(base.file, q, prior) });
+        const d = base.file;
+        const message = (
+          status: string,
+          body: string,
+          suggestions?: string[],
+        ) => ({
+          ...analyze(d, "概览"),
+          status,
+          message: body,
+          suggestions,
+          rows: [],
+          file: undefined,
+        });
+        const report = () =>
+          update({ q, a: message("report", fileReport(d, prev)) });
+        if (
+          /^(请|帮我|给我)?(生成|输出|导出|写)?(一份)?(数据)?(分析)?报告[。！!]*$/.test(
+            q.replace(/\s/g, ""),
+          )
+        ) {
+          report();
+        } else if (
+          (useAI || profile) &&
+          !/^(查看缺失值|预览数据|文件概览)$/.test(q)
+        ) {
+          stage(
+            profile
+              ? "正在识别字段含义和分析方向…"
+              : "正在理解追问并生成计算计划…",
+          );
+          const response = await fetch(
+            (pages ? worker : "") + "/api/file-plan",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                file_task: profile ? "profile" : "query",
+                question: q,
+                context: fileContext(d, prev),
+              }),
+              signal: AbortSignal.any([
+                controller.signal,
+                AbortSignal.timeout(50000),
+              ]),
+            },
+          );
+          const data = await response.json();
+          if (!response.ok)
+            throw Error(
+              typeof data.detail === "string"
+                ? data.detail
+                : "无法连接模型，请切换至本地分析。",
+            );
+          if (data?.kind === "report") report();
+          else if (data?.kind === "query" && !profile) {
+            const p = data.spec;
+            if (!p || typeof p !== "object")
+              throw Error("缺少分析计划，请重新提问。");
+            const { metric, group, op, filter, order, limit, grain } = p;
+            update({
+              q,
+              ai: true,
+              a: calculate(
+                d,
+                {
+                  metric: metric ?? "",
+                  group: group ?? "",
+                  op,
+                  filter,
+                  order,
+                  limit,
+                  grain,
+                },
+                q,
+              ),
+            });
+          } else if (
+            (data?.kind === "clarify" ||
+              (profile && data?.kind === "profile")) &&
+            typeof data.message === "string"
+          ) {
+            const questions = Array.isArray(data.suggestions)
+              ? data.suggestions
+                  .filter(
+                    (v: unknown) => typeof v === "string" && v.length <= 80,
+                  )
+                  .slice(0, 3)
+              : [];
+            update({
+              q,
+              ai: true,
+              a: message(data.kind, data.message, questions),
+            });
+          } else throw Error("模型没有返回可执行的分析计划，请换个问法。");
+        } else {
+          const prior = [...prev].reverse().find((t) => t.a?.file?.spec)?.a
+            ?.file?.spec;
+          update({ q, a: analyze(d, q, prior) });
+        }
         return;
       }
       const url = pages
@@ -297,14 +434,24 @@ export default function Page() {
         ?.a?.plan;
       const pending =
         prev.at(-1)?.a?.status === "clarify" ? prev.at(-1)?.q : undefined;
-      const context = prev.filter(t => t.a && !t.a.file).slice(-6).map(({q, a}) => {
-        const answer = a!;
-        const text = answer.status === "ok"
-          ? JSON.stringify({summary: presentation(answer).summary, unit: answer.unit,
-              sample: answer.rows.slice(0, 12), totalRows: answer.rows.length})
-          : answer.message;
-        return "用户：" + q + "\n助手：" + (text || "").slice(0, 1250);
-      }).join("\n").slice(-2400);
+      const context = prev
+        .filter((t) => t.a && !t.a.file)
+        .slice(-6)
+        .map(({ q, a }) => {
+          const answer = a!;
+          const text =
+            answer.status === "ok"
+              ? JSON.stringify({
+                  summary: presentation(answer).summary,
+                  unit: answer.unit,
+                  sample: answer.rows.slice(0, 12),
+                  totalRows: answer.rows.length,
+                })
+              : answer.message;
+          return "用户：" + q + "\n助手：" + (text || "").slice(0, 1250);
+        })
+        .join("\n")
+        .slice(-2400);
       const r = await fetch(
         url,
         pages && demo
@@ -334,7 +481,9 @@ export default function Page() {
               ]),
             },
       );
-      const data = await responseData(r, stage, delta => write(text => text + delta));
+      const data = await responseData(r, stage, (delta) =>
+        write((text) => text + delta),
+      );
       if (!r.ok)
         throw new Error(
           typeof data.detail === "string"
@@ -379,7 +528,9 @@ export default function Page() {
   }, [ready, busy, active]);
   const latest = last?.a;
   const suggestions = chat?.file
-    ? prompts(chat.file)
+    ? latest?.suggestions?.length
+      ? latest.suggestions
+      : prompts(chat.file)
     : latest?.plan?.analysis === "delta"
       ? ["只看华东，按周展示", "换成按地区归因"]
       : ["按渠道对比", "只看华东地区", "分析 2025 年 6 月销售下滑原因"];
@@ -569,7 +720,16 @@ export default function Page() {
                     <p className="error">
                       {error}
                       {i === turns.length - 1 && (
-                        <button onClick={() => send(q, demo, true)}>
+                        <button
+                          onClick={() =>
+                            send(
+                              q,
+                              demo,
+                              true,
+                              useAI && q === "识别字段含义并推荐分析方向",
+                            )
+                          }
+                        >
                           <RotateCw />
                           重试
                         </button>
@@ -582,10 +742,23 @@ export default function Page() {
                       <LoaderCircle />
                       {progress}
                     </p>
+                  ) : a.status === "report" ? (
+                    <section className="report">
+                      <button onClick={() => downloadReport(a.message!)}>
+                        <Download />
+                        下载报告 · TXT
+                      </button>
+                      <button onClick={() => printReport(a.message!)}>
+                        打印 / 保存 PDF
+                      </button>
+                      <div className="prose">{a.message}</div>
+                    </section>
                   ) : a.status === "ok" ? (
                     <Result a={a} />
                   ) : (
-                    <div className="prose">{a.message || "这个范围内没有数据，试试 2025 年。"}</div>
+                    <div className="prose">
+                      {a.message || "这个范围内没有数据，试试 2025 年。"}
+                    </div>
                   )}
                 </div>
               </article>
@@ -613,6 +786,38 @@ export default function Page() {
             {busy && !request.current && <small>{progress}</small>}
             {!busy && (latest?.status === "ok" || chat?.file) && (
               <div className="chips">
+                {chat?.file && (
+                  <>
+                    <button
+                      className="ai-toggle"
+                      aria-pressed={useAI}
+                      onClick={() => {
+                        if (useAI) {
+                          enableAI("");
+                          return;
+                        }
+                        if (
+                          !confirm(
+                            "开启当前文件的 AI 分析？列名、类型、行数、缺失和去重数、AI 模式的问题及最近 5 轮计划（含筛选条件）会发送给 DeepSeek。不会自动上传文件明细。请勿用于敏感数据。开启时和每次 AI 提问消耗 1 次模型额度，生成报告免费。",
+                          )
+                        )
+                          return;
+                        enableAI(active);
+                        void send(
+                          "识别字段含义并推荐分析方向",
+                          undefined,
+                          false,
+                          true,
+                        );
+                      }}
+                    >
+                      {useAI ? "关闭 AI 分析" : "开启 AI 读表"}
+                    </button>
+                    <button onClick={() => send("生成分析报告")}>
+                      生成分析报告
+                    </button>
+                  </>
+                )}
                 {suggestions.map((q) => (
                   <button key={q} onClick={() => send(q)}>
                     <ArrowUpRight />
@@ -635,7 +840,9 @@ export default function Page() {
                 onChange={(e) => edit(e.target.value)}
                 placeholder={
                   chat?.file
-                    ? "按列名提问，如“按地区统计销售额总和”"
+                    ? useAI
+                      ? "直接追问，例如“只看华东，按月比较呢？”"
+                      : "按列名提问，或开启 AI 读表"
                     : turns.length
                       ? "继续聊，或问个新问题…"
                       : "给 DataPilot 发消息…"
@@ -664,7 +871,12 @@ export default function Page() {
                   <Paperclip />
                 </button>
                 <ChartNoAxesCombined />
-                {chat?.file ? "本地分析" : "DeepSeek"} <span>Enter 发送</span>
+                {chat?.file
+                  ? useAI
+                    ? "AI 读表"
+                    : "本地分析"
+                  : "DeepSeek"}{" "}
+                <span>Enter 发送</span>
                 {busy && request.current ? (
                   <button
                     type="button"
@@ -683,13 +895,28 @@ export default function Page() {
                 )}
               </div>
             </form>
-            {!turns.length && <div className="starters">
-              {["你能帮我做什么？", "怎么分析销售下滑？", "查一下 2025 年各月净销售额"].map(q =>
-                <button disabled={!ready || busy} key={q} onClick={() => send(q)}>{q}</button>)}
-            </div>}
+            {!turns.length && (
+              <div className="starters">
+                {[
+                  "你能帮我做什么？",
+                  "怎么分析销售下滑？",
+                  "查一下 2025 年各月净销售额",
+                ].map((q) => (
+                  <button
+                    disabled={!ready || busy}
+                    key={q}
+                    onClick={() => send(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="notice">
               {chat?.file
-                ? "文件仅在此浏览器处理并保存 · 支持分组、求和、均值、最值和行数"
+                ? useAI
+                  ? "DeepSeek 理解字段与问题 · 浏览器计算结果 · 关闭 AI 可恢复纯本地模式"
+                  : "文件在本机处理 · 开启 AI 可理解自然语言追问 · 报告在本机生成"
                 : pages
                   ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}

@@ -11,6 +11,7 @@ export type Answer = {
   session_id: string;
   status: string;
   message?: string;
+  suggestions?: string[];
   summary?: string;
   unit: string;
   rows: Row[];

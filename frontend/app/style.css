@@ -693,3 +693,8 @@ textarea::placeholder {
 .typing::after { content: "●"; color: #4372ec; margin-left: 4px; font-size: 12px; }
 textarea { field-sizing: content; min-height: 48px; max-height: 25vh; }
 header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chips .ai-toggle, .report button { color: #234eae; background: #edf4ff; }
+.chips .ai-toggle[aria-pressed=true] { border-color: #739df3; }
+.report { padding: 20px; border: 1px solid var(--edge); border-radius: 16px; }
+.report button { gap: 6px; border-radius: 10px; padding: 8px 12px; margin-bottom: 16px; }
+.report .prose { font-size: 14px; font-variant-numeric: tabular-nums; }

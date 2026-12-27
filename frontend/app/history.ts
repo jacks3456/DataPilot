@@ -1,7 +1,13 @@
 import { createStore, entries, set, del, clear } from "idb-keyval";
 import type { Dataset } from "./files";
 import type { Answer } from "./model";
-export type Turn = { q: string; a?: Answer; error?: string; demo?: string };
+export type Turn = {
+  q: string;
+  ai?: boolean;
+  a?: Answer;
+  error?: string;
+  demo?: string;
+};
 export type Chat = {
   id: string;
   title: string;

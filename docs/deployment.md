@@ -6,7 +6,7 @@
 
 Worker 发布时一并打包 frontend/out 的公开网页，更新后需重新发布 Worker。GitHub Actions 通过 frontend 的静态导出发布到 Pages。四个示例使用 frontend/public/demo 中从 PostgreSQL 示例接口导出的 JSON，保留源 SQL 并剔除会话和请求 ID。线上自由提问使用 SQLite 日聚合表。Cloudflare 仅保存模拟汇总和每日计数，查询时发送当前问题、最近最多六轮对话摘要（共最多 2400 个字符）、上一轮成功计划和待澄清的问题至 DeepSeek。请勿输入真实业务信息。
 
-公开版复用 Python 端的规划提示，使用独立 JavaScript 校验器和 SQL 编译器，没有部署 Python 服务或 LangGraph 纠错循环。浏览器通过 IndexedDB 保留历史与导入表。文件查询在浏览器内完成，不经过 Worker。在线问题通过 NDJSON 接收执行进度。模型不能访问原表。配额按全站共享，不能保证每位访客都有可用额度。
+公开版复用 Python 端的规划提示，使用独立 JavaScript 校验器和 SQL 编译器，没有部署 Python 服务或 LangGraph 纠错循环。浏览器通过 IndexedDB 保留历史与导入表。文件计算在浏览器内完成。选择 AI 读表后，字段画像和最近的 AI 问题与计划通过 /api/file-plan 发送给 DeepSeek，不自动发送文件明细。在线问题通过 NDJSON 接收执行进度。模型不能访问原表。配额按全站共享，不能保证每位访客都有可用额度。
 
 ## 更新与验证
 
