@@ -196,3 +196,28 @@ test("line delimited JSON and nested cells", async () => {
     ["", '{"c":2}'],
   ]);
 });
+
+import { countQuestion, recoverHeaders } from "../app/files.ts";
+test("banner above headers, saved chats and cross-sheet text counts", () => {
+  const data = [
+    ["Table1", "", "RMB", "RMB"],
+    ["BU", "Brand", "Actual", "Target"],
+    ["A", "x", 1, 2],
+    ["A", "y", 2, 3],
+    ["B", "", 2, 3],
+  ];
+  const w = workbook("sales", [
+    { sheet: "基础操作", data },
+    { sheet: "第二表", data: [["Brand"], ["y"], ["z"]] },
+  ]);
+  assert.equal(countQuestion(w, "BU 个数是多少？").rows[0].value, 2);
+  assert.equal(
+    countQuestion(recoverHeaders(dataset("旧表", data)), "Brand有多少").rows[0]
+      .value,
+    2,
+  );
+  assert.match(countQuestion(w, "Brand 个数是多少").summary, /3 个不同值/);
+  assert.equal(countQuestion(w, "基础操作中的Brand有多少")?.rows[0].value, 2);
+  assert.equal(countQuestion(w, "按 BU 统计 Brand 个数"), undefined);
+  assert.equal(countQuestion(w, "Actual有多少"), undefined);
+});

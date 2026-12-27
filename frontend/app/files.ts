@@ -96,7 +96,7 @@ export function workbook(
         dates: [],
       };
     }
-    return dataset(sheet, records);
+    return recoverHeaders(dataset(sheet, records));
   });
   if (!sheets.some((s) => s.rows.length)) throw Error("工作簿没有数据。");
   if (sheets.length === 1) return { ...sheets[0], name };
@@ -398,7 +398,8 @@ export function calculate(d: Dataset, spec: Spec, question = ""): Answer {
   const count = spec.op === "行数",
     i = keys.indexOf(spec.metric),
     g = keys.indexOf(group);
-  if (!count && !(distinct ? keys : d.numeric).includes(spec.metric))
+  if (distinct && i < 0) throw Error("未找到去重字段，请核对字段名称。");
+  if (!count && !distinct && !d.numeric.includes(spec.metric))
     throw Error("请指定数值列：" + (d.numeric.join("、") || "未识别到数值列"));
   const codes = new Map<string, number>();
   const buckets = new Map<string, number[]>();
@@ -787,5 +788,112 @@ export function retrieveRows(
       " 行，展示 " +
       result.rows.length +
       " 行。",
+  };
+}
+
+// Older browser histories already contain the banner as normalized column names.
+export function recoverHeaders(d: Dataset): Dataset {
+  if (d.sheets) return { ...d, sheets: d.sheets.map(recoverHeaders) };
+  if (d.rows.length < 2) return d;
+  const labels = d.keys.filter((k) => !/^列\d+$/.test(k));
+  const banner =
+    labels.length === 1 || labels.some((k) => /^table\s*\d+$/i.test(k));
+  if (!banner) return d;
+  const candidates = d.rows.slice(0, Math.min(5, d.rows.length - 1));
+  const index = candidates.findIndex((row, i) => {
+    const next = d.rows[i + 1];
+    const fields = row.filter(
+      (v, j) => v && next[j] && v.length <= 60 && !Number.isFinite(numeric(v)),
+    );
+    return (
+      new Set(fields).size >=
+      Math.max(2, labels.length === 1 ? 2 : Math.max(4, labels.length))
+    );
+  });
+  return index < 0 ? d : dataset(d.name, d.rows.slice(index));
+}
+
+export function countQuestion(
+  d: Dataset,
+  question: string,
+): Answer | undefined {
+  const norm = (s: string) => s.replace(/\s+/g, "").toLowerCase();
+  const q = norm(question)
+    .replace(/[?？。！!]+$/, "")
+    .replace(/^(请问|请帮我|帮我|请)?(统计一下|统计|计算一下|计算)?/, "");
+  const matches = [];
+  for (const s of d.sheets ?? [d]) {
+    for (const [i, key] of s.keys.entries()) {
+      const field = norm(key);
+      const scoped = norm(s.name);
+      const rest = q.startsWith(scoped)
+        ? q.slice(scoped.length).replace(/^(中的?|里的?|的)/, "")
+        : q;
+      const suffix = rest.startsWith(field) ? rest.slice(field.length) : "";
+      const explicit =
+        /^的?(去重后?|不同值|唯一值|不重复的?)(个数|数量|数)?(是|有|为)?(多少个?|几个)?$/.test(
+          suffix,
+        );
+      const simple =
+        /^的?(一共|总共)?(个数|数量|种类)?(是|有|为)?(多少[个种]?|几个|几种)$/.test(
+          suffix,
+        ) ||
+        /^(个数|数量)$/.test(suffix) ||
+        ["有多少个", "有几种", "有几个", "多少个"].some(
+          (prefix) => rest === prefix + field,
+        );
+      if (
+        !explicit &&
+        (!simple ||
+          (s.numeric.includes(key) &&
+            !/个数|几个|多少个|几种|多少种/.test(suffix)))
+      )
+        continue;
+      matches.push({ s, i, key });
+    }
+  }
+  if (!matches.length || new Set(matches.map((m) => norm(m.key))).size !== 1)
+    return;
+  const union = new Set<string>();
+  const rows = matches.map(({ s, i }) => {
+    const values = new Set(s.rows.map((r) => r[i]).filter(Boolean));
+    for (const v of values) union.add(v);
+    return { source: s.name, value: values.size };
+  });
+  const { key, s } = matches[0];
+  const title = key + " 去重数";
+  const scope =
+    rows.length === 1
+      ? s.name
+      : "全工作簿（" + rows.length + " 张含此字段的表）";
+  return {
+    ...metadata(d).base,
+    rows,
+    columns: ["source", "value"],
+    summary:
+      scope +
+      " · " +
+      key +
+      " 有 " +
+      union.size +
+      " 个不同值，已排除空值。" +
+      (rows.length > 1 ? "同名值跨表只计一次。" : ""),
+    sql: "按字段原值去重，忽略空白，区分大小写。",
+    file: {
+      title,
+      period: scope,
+      mode: "table",
+      headers: ["来源", title],
+      ...(rows.length === 1
+        ? { spec: { sheet: s.name, op: "去重数", metric: key, group: "" } }
+        : {
+            specs: matches.map((m) => ({
+              sheet: m.s.name,
+              op: "去重数",
+              metric: m.key,
+              group: "",
+            })),
+          }),
+    },
   };
 }

@@ -30,6 +30,8 @@ import {
 import { restore, save, remove, erase, type Turn, type Chat } from "./history";
 import {
   analyze,
+  countQuestion,
+  recoverHeaders,
   loadFile,
   prompts,
   executePlan,
@@ -329,6 +331,11 @@ export default function Page() {
     try {
       if (base?.file) {
         const d = base.file;
+        const counted = !profile && countQuestion(d, q);
+        if (counted) {
+          update({ q, a: counted, ai: useAI });
+          return;
+        }
         const message = (
           status: string,
           body: string,
@@ -490,7 +497,11 @@ export default function Page() {
           ? "已停止生成。已发出的模型请求可能仍计入额度。"
           : e instanceof Error && e.name === "Error"
             ? e.message
-            : "未能获取结果，请确认 API 已启动后重试。",
+            : e instanceof Error && e.name === "TimeoutError"
+              ? "分析超时，请重试或切换本地分析。"
+              : e instanceof SyntaxError
+                ? "分析服务返回的内容无法解析，请重试。"
+                : "未能获取结果，请检查网络连接后重试。",
       });
     } finally {
       request.current = null;
@@ -503,7 +514,11 @@ export default function Page() {
       toggle(innerWidth >= 800);
       void restore()
         .then((list) => {
-          setChats(list);
+          setChats(
+            list.map((c) =>
+              c.file ? { ...c, file: recoverHeaders(c.file) } : c,
+            ),
+          );
           select(crypto.randomUUID());
         })
         .catch(storageError)
