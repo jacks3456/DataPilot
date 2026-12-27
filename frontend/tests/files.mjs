@@ -44,12 +44,18 @@ test("text file parsers and invalid input", async () => {
     (await loadFile(new File(["a\tb\n1\t2"], "a.tsv"))).numeric,
     ["a", "b"],
   );
-  assert.throws(() =>
-    dataset("d", [
-      ["a", "a"],
-      [1, 2],
-    ]),
+  const messy = await loadFile(
+    new File(["金额, 金额 , ,金额_2,列3\n1,2,3,4,5"], "重复.csv"),
   );
+  assert.deepEqual(messy.keys, ["金额", "金额_3", "列3_2", "金额_2", "列3"]);
+  assert.deepEqual(messy.rows[0], ["1", "2", "3", "4", "5"]);
+  const long = "字".repeat(79);
+  const data = dataset("表.xlsx", [
+    [long + "😀", long + "😀", null],
+    [1, 2, 3],
+  ]);
+  assert.deepEqual(data.keys, [long, "字".repeat(78) + "_2", "列3"]);
+  assert.throws(() => dataset("d", [["a"], [1, 2]]), /数据列多于表头/);
   await assert.rejects(loadFile(new File(["[]"], "bad.json")));
 });
 test("stream decodes split UTF-8 and stops on errors", async () => {
@@ -138,4 +144,55 @@ test("explicit monthly follow-up replaces stale dimension only with a unique dat
     [1300, 300],
   );
   assert.throws(() => calculate(doc, spec, "按地区和每个月统计"));
+});
+
+import {
+  workbook,
+  executePlan,
+  compareSheets,
+  retrieveRows,
+} from "../app/files.ts";
+test("all sheets are available without exposing rows or double counting", () => {
+  const w = workbook("private.xlsx", [
+    { sheet: "说明", data: [["说明文本"]] },
+    { sheet: "空", data: [] },
+    ...["甲", "乙"].map((sheet) => ({
+      sheet,
+      data: [
+        ["姓名", "金额"],
+        ["private-person", 12],
+      ],
+    })),
+  ]);
+  const context = fileContext(w, []);
+  assert.equal(JSON.parse(context).sheets.length, 4);
+  assert.ok(!context.includes("private"));
+  assert.equal(analyze(w, "文件概览").rows.length, 4);
+  const specs = ["甲", "乙"].map((sheet) => ({
+    sheet,
+    metric: "金额",
+    op: "总和",
+    group: "",
+  }));
+  assert.throws(() => executePlan(w, { ...specs[0], sheet: "不存在" }, ""));
+  assert.deepEqual(
+    compareSheets(w, specs, "").rows.map((r) => r.value),
+    [12, 12],
+  );
+  assert.deepEqual(
+    retrieveRows(w, {
+      sheet: "乙",
+      fields: ["金额"],
+      filter: ["姓名", "private-person"],
+    }).rows,
+    [{ c0: "12" }],
+  );
+  assert.throws(() => retrieveRows(w, { sheet: "乙", fields: ["不存在"] }));
+});
+test("line delimited JSON and nested cells", async () => {
+  const f = await loadFile(new File(['{"a":1}\n{"b":{"c":2}}'], "a.jsonl"));
+  assert.deepEqual(f.rows, [
+    ["1", ""],
+    ["", '{"c":2}'],
+  ]);
 });

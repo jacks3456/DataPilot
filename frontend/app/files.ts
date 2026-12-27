@@ -2,6 +2,7 @@ import type { Answer, Row } from "./model";
 import Papa from "papaparse";
 
 export type Dataset = {
+  sheets?: Dataset[];
   name: string;
   keys: string[];
   rows: string[][];
@@ -9,6 +10,7 @@ export type Dataset = {
   dates: string[];
 };
 export type Spec = {
+  sheet?: string;
   metric: string;
   group: string;
   op: string;
@@ -27,18 +29,31 @@ function numeric(s: string) {
 export function dataset(name: string, records: unknown[][]): Dataset {
   const [header, ...body] = records.filter((r) => r.some((x) => text(x)));
   if (!header || !body.length) throw Error("需要首行列名和至少一行数据。");
-  const keys = Array.from(header, text);
-  if (
-    keys.some((k) => !k || k.length > 80) ||
-    new Set(keys).size !== keys.length
-  )
-    throw Error("请使用不重复的非空列名，每列最多 80 字。");
   if (
     body.length > 50000 ||
-    keys.length > 100 ||
-    body.length * keys.length > 500000
+    header.length > 100 ||
+    body.length * header.length > 500000
   )
     throw Error("最多 5 万行、100 列、50 万个单元格。");
+  const names = Array.from(header, text);
+  const reserved = new Set(names);
+  const used = new Set<string>();
+  const shorten = (value: string, length: number) =>
+    value
+      .slice(0, length)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .trimEnd();
+  const keys = names.map((name, i) => {
+    const base = shorten(name, 80) || `列${i + 1}`;
+    let key = base;
+    let count = 2;
+    while (used.has(key) || (key !== name && reserved.has(key))) {
+      const suffix = `_${count++}`;
+      key = shorten(base, 80 - suffix.length) + suffix;
+    }
+    used.add(key);
+    return key;
+  });
   const rows = body.map((r) => {
     if (r.length > keys.length && r.slice(keys.length).some((x) => text(x)))
       throw Error("数据列多于表头，请检查分隔符。");
@@ -61,38 +76,74 @@ export function dataset(name: string, records: unknown[][]): Dataset {
     ),
   };
 }
+export function workbook(
+  name: string,
+  input: { sheet: string; data: unknown[][] }[],
+): Dataset {
+  let cells = 0;
+  const sheets = input.map(({ sheet, data }) => {
+    const records = data.filter((row) => row.some((x) => text(x)));
+    const width = records.reduce((max, row) => Math.max(max, row.length), 0);
+    cells += width * records.length;
+    if (cells > 500000) throw Error("工作簿合计最多 50 万个单元格。");
+    if (records.length < 2) {
+      // A one-row note has no header. Preserve its contents as data.
+      return {
+        name: sheet,
+        rows: records.map((row) => Array.from(row, text)),
+        keys: Array.from({ length: width }, (_, i) => "列" + (i + 1)),
+        numeric: [],
+        dates: [],
+      };
+    }
+    return dataset(sheet, records);
+  });
+  if (!sheets.some((s) => s.rows.length)) throw Error("工作簿没有数据。");
+  if (sheets.length === 1) return { ...sheets[0], name };
+  return { name, sheets, rows: [], keys: [], numeric: [], dates: [] };
+}
+
 export async function loadFile(file: File) {
   if (file.size > 5 * 1024 * 1024) throw Error("文件不能超过 5 MB。");
   const ext = file.name.split(".").pop()?.toLowerCase();
   if (ext === "xlsx") {
-    const { readSheet } = await import("read-excel-file/browser");
-    return dataset(file.name, await readSheet(file, 1));
+    const { default: read } = await import("read-excel-file/browser");
+    return workbook(file.name, await read(file));
   }
   const raw = (await file.text()).replace(/^\uFEFF/, "");
-  if (ext === "json") {
-    const items = JSON.parse(raw);
+  if (ext === "json" || ext === "jsonl" || ext === "ndjson") {
+    const parsed =
+      ext === "json"
+        ? JSON.parse(raw)
+        : raw
+            .split(/\r?\n/)
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line));
+    const items = Array.isArray(parsed) ? parsed : [parsed];
     if (
       !Array.isArray(items) ||
       !items.length ||
-      !items.every(
-        (r) =>
-          r &&
-          typeof r === "object" &&
-          !Array.isArray(r) &&
-          Object.values(r).every((v) => v == null || typeof v !== "object"),
-      )
+      !items.every((r) => r && typeof r === "object" && !Array.isArray(r))
     )
-      throw Error("JSON 需为扁平对象数组。");
+      throw Error("JSON 需要对象或对象数组。");
     const keys = [...new Set(items.flatMap((r) => Object.keys(r)))];
     if (keys.length > 100 || keys.length * items.length > 500000)
       throw Error("文件列数或单元格过多。");
     return dataset(file.name, [
       keys,
-      ...items.map((r) => keys.map((k) => (Object.hasOwn(r, k) ? r[k] : ""))),
+      ...items.map((r) =>
+        keys.map((k) =>
+          !Object.hasOwn(r, k)
+            ? ""
+            : r[k] && typeof r[k] === "object"
+              ? JSON.stringify(r[k])
+              : r[k],
+        ),
+      ),
     ]);
   }
-  if (ext !== "csv" && ext !== "tsv")
-    throw Error("支持 .csv、.tsv、.xlsx、.json。");
+  if (ext !== "csv" && ext !== "tsv" && ext !== "txt")
+    throw Error("支持 XLSX、CSV、TSV、分隔文本 TXT、JSON、JSONL 和 NDJSON。");
   const parsed = Papa.parse<string[]>(raw, {
     delimiter: ext === "tsv" ? "\t" : "",
     skipEmptyLines: "greedy",
@@ -102,6 +153,7 @@ export async function loadFile(file: File) {
   return dataset(file.name, parsed.data);
 }
 export function prompts(d: Dataset) {
+  if (d.sheets) return ["文件概览", "查看缺失值", "预览数据"];
   const metric =
     d.numeric.find((k) => !/编号|^id$|编码|序号/i.test(k)) || d.numeric[0];
   const group = d.keys.find(
@@ -127,6 +179,48 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
   const preview = /预览|明细|前\s*\d+\s*行/.test(q),
     profile = /概览|缺失|概况|列名|字段/.test(q);
   const { base, info } = metadata(d);
+  if (d.sheets) {
+    if (!preview && !profile) {
+      const candidates = d.sheets.filter((s) => q.includes(s.name));
+      if (candidates.length !== 1)
+        throw Error(
+          "请开启 DeepSeek 自动定位数据，或在本地问题中注明工作表名。",
+        );
+      return analyze(
+        candidates[0],
+        q,
+        prior?.sheet === candidates[0].name ? prior : undefined,
+      );
+    }
+    const rows = d.sheets.map((s) => ({
+      sheet: s.name,
+      count: s.rows.length,
+      width: s.keys.length,
+      fields: preview
+        ? s.rows[0]?.join(" · ") || "空表"
+        : q.includes("缺失")
+          ? s.rows.reduce((n, r) => n + r.filter((x) => !x).length, 0)
+          : s.keys.join("、") || "空表",
+    }));
+    return {
+      ...base,
+      rows,
+      columns: ["sheet", "count", "width", "fields"],
+      file: {
+        title: "工作簿概览",
+        period: d.name,
+        mode: "table",
+        headers: [
+          "工作表",
+          "数据行",
+          "列数",
+          preview ? "首行数据" : q.includes("缺失") ? "空值数" : "字段",
+        ],
+      },
+      summary: "已读取全部 " + rows.length + " 张工作表。直接提问即可。",
+      sql: "本地读取全部工作表，忽略空白行。",
+    };
+  }
   if (preview || profile) {
     const n = Math.min(Number(q.match(/前\s*(\d+)/)?.[1] || 20), 500);
     const rows = preview
@@ -162,7 +256,7 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
           " 行，识别到 " +
           d.numeric.length +
           " 个数值字段。",
-      sql: "本地读取，忽略空白行。Excel 仅读取首张工作表。",
+      sql: "本地读取，忽略空白行。",
     };
   }
   const longest = (ks: string[]) =>
@@ -409,24 +503,58 @@ export function calculate(d: Dataset, spec: Spec, question = ""): Answer {
 
 type Exchange = { q: string; a?: Answer; ai?: boolean };
 export function fileContext(d: Dataset, history: Exchange[]) {
-  const columns = analyze(d, "概览").rows;
+  const schema = d.sheets
+    ? {
+        schema:
+          "按问题自动匹配 sheets。query 的 spec 必须带精确 sheet。跨表分别计算用 kind=compare 和 specs 数组；明细用 kind=lookup 和 spec={sheet,fields,filter,limit}。",
+        sheets: d.sheets.map((s) => ({
+          sheet: s.name,
+          rowCount: s.rows.length,
+          columns: s.keys.length ? analyze(s, "概览").rows : [],
+        })),
+      }
+    : { rowCount: d.rows.length, columns: analyze(d, "概览").rows };
   const recent = history
     .filter((t) => t.ai && t.a)
     .slice(-5)
     .map((t) => ({
       question: t.q,
       spec: t.a?.file?.spec,
+      specs: t.a?.file?.specs,
+      lookup: t.a?.file?.title === "数据预览" ? t.a.params : undefined,
       clarification: t.a?.status === "clarify" ? t.a.message : undefined,
     }));
-  const encode = () =>
-    JSON.stringify({ rowCount: d.rows.length, columns, history: recent });
+  const encode = () => JSON.stringify({ ...schema, history: recent });
   while (recent.length > 1 && encode().length > 14000) recent.shift();
+  if (encode().length > 14000 && schema.sheets) {
+    const compact = JSON.stringify({
+      schema: schema.schema,
+      sheets: schema.sheets.map((s) => ({
+        sheet: s.sheet,
+        rowCount: s.rowCount,
+        columns: s.columns.map((c) => [c.field, c.type]),
+      })),
+      history: recent,
+    });
+    if (compact.length <= 14000) return compact;
+  }
   if (encode().length > 14000)
     throw Error("字段描述过长，请减少列数或缩短列名。");
   return encode();
 }
 
 export function fileReport(d: Dataset, history: Exchange[]): string {
+  if (d.sheets)
+    return d.sheets
+      .map((s) =>
+        s.keys.length
+          ? fileReport(
+              s,
+              history.filter((t) => t.a?.file?.spec?.sheet === s.name),
+            )
+          : s.name + " · 空表",
+      )
+      .join("\n\n");
   const fields = analyze(d, "概览").rows;
   const fmt = (x: unknown) =>
     Number(x).toLocaleString("zh-CN", { maximumFractionDigits: 6 });
@@ -555,4 +683,109 @@ export function fileReport(d: Dataset, history: Exchange[]): string {
         : "建议结合业务主键检查重复记录。"),
   );
   return lines.join("\n");
+}
+
+export function executePlan(d: Dataset, input: Spec, question: string): Answer {
+  const { sheet, metric, group, op, filter, order, limit, grain } = input;
+  const spec = {
+    metric: metric ?? "",
+    group: group ?? "",
+    op,
+    filter,
+    order,
+    limit,
+    grain,
+  };
+  if (!d.sheets) return calculate(d, spec, question);
+  const source = d.sheets.find((s) => s.name === sheet);
+  if (!source || !source.rows.length)
+    throw Error("未定位到有效工作表，请补充要分析的业务指标。");
+  const answer = calculate(source, { ...spec, sheet }, question);
+  return { ...answer, summary: "来源：" + sheet + " · " + answer.summary };
+}
+
+export function compareSheets(d: Dataset, specs: Spec[], q: string): Answer {
+  if (!d.sheets || !Array.isArray(specs) || !specs.length || specs.length > 20)
+    throw Error("跨表计划需包含 1 至 20 个计算。");
+  const answers = specs.map((p) => executePlan(d, p, q));
+  const rows = answers.flatMap((a, i) =>
+    a.rows.map((r) => ({
+      sheet: specs[i].sheet!,
+      metric: a.file!.title,
+      label: r.label ?? "全部",
+      value: r.value,
+    })),
+  );
+  return {
+    ...answers[0],
+    rows: rows.slice(0, 500),
+    columns: ["sheet", "metric", "label", "value"],
+    truncated: rows.length > 500 || answers.some((a) => a.truncated),
+    sql: answers.map((a, i) => specs[i].sheet + " · " + a.sql).join("\n"),
+    params: { specs },
+    summary: "按来源分别计算，未合并加总。",
+    file: {
+      title: "跨表对比",
+      specs,
+      period: d.name,
+      mode: "table",
+      headers: ["工作表", "指标", "分组", "结果"],
+    },
+  };
+}
+
+export function retrieveRows(
+  d: Dataset,
+  p: {
+    sheet?: string;
+    fields: string[];
+    filter?: [string, string];
+    limit?: number;
+  },
+): Answer {
+  const s = d.sheets ? d.sheets.find((x) => x.name === p?.sheet) : d;
+  if (!s || !Array.isArray(p?.fields))
+    throw Error("明细查询缺少有效来源或字段。");
+  const fields = p.fields.length ? p.fields : s.keys;
+  const { filter, limit = 20 } = p;
+  if (
+    fields.length > s.keys.length ||
+    new Set(fields).size !== fields.length ||
+    fields.some((k) => !s.keys.includes(k)) ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 500 ||
+    (filter != null &&
+      (!Array.isArray(filter) ||
+        filter.length !== 2 ||
+        !s.keys.includes(filter[0]) ||
+        typeof filter[1] !== "string"))
+  )
+    throw Error("请核对明细字段、条件和行数（1–500）。");
+  const matching = filter
+    ? s.rows.filter((r) => r[s.keys.indexOf(filter[0])] === filter[1])
+    : s.rows;
+  if (!matching.length) throw Error("没有符合条件的记录。");
+  const result = analyze(
+    {
+      ...s,
+      keys: fields,
+      rows: matching
+        .slice(0, limit)
+        .map((r) => fields.map((k) => r[s.keys.indexOf(k)])),
+    },
+    "预览前" + limit + "行",
+  );
+  return {
+    ...result,
+    params: p,
+    truncated: matching.length > limit,
+    summary:
+      s.name +
+      " · 匹配 " +
+      matching.length +
+      " 行，展示 " +
+      result.rows.length +
+      " 行。",
+  };
 }

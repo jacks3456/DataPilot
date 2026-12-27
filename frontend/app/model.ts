@@ -3,6 +3,7 @@ export type Row = Record<string, string | number | null>;
 export type Answer = {
   file?: {
     spec?: Spec;
+    specs?: Spec[];
     title: string;
     period: string;
     mode: "table" | "number" | "bar" | "line";
