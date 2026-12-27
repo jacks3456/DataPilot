@@ -390,28 +390,8 @@ export default function Page() {
             fileContext(d, prev),
           );
           if (data?.kind === "semantic" && !profile) {
-            const { distinct, context, source } = textCandidates(d, data.spec);
-            if (
-              !confirm(
-                "需要判断" +
-                  (d.sheets ? "「" + source.name + "」中" : "") +
-                  "「" +
-                  data.spec.field +
-                  "」的文本含义。允许将这一列的 " +
-                  distinct.length +
-                  " 个不同非空值发送给 DeepSeek 吗？将额外使用一次模型额度。若内容敏感，请取消。",
-              )
-            ) {
-              update({
-                q,
-                a: message(
-                  "clarify",
-                  "未发送文本内容。仅凭字段统计无法完成此次判断。",
-                ),
-              });
-              return;
-            }
-            stage("正在比较文本并核对匹配记录…");
+            const { context } = textCandidates(d, data.spec);
+            stage(`正在用 DeepSeek 比较「${data.spec.field}」的去重文本…`);
             const selection = await requestPlan("select", context);
             if (
               selection?.kind === "clarify" &&
@@ -942,7 +922,7 @@ export default function Page() {
             )}
             <div className="notice">
               {chat?.file
-                ? "DeepSeek 接收问题、字段统计和近期计划 · 文本内容经确认后发送"
+                ? "DeepSeek 接收问题、字段统计和近期计划。文本分析会自动发送相关列的去重文本，额外调用一次。请勿提交敏感数据。"
                 : pages
                   ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}
