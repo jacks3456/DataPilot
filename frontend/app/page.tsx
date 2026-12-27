@@ -30,7 +30,7 @@ import {
 import { restore, save, remove, erase, type Turn, type Chat } from "./history";
 import {
   analyze,
-  countQuestion,
+  unionDistinct,
   recoverHeaders,
   loadFile,
   prompts,
@@ -45,8 +45,11 @@ import { Answer, presentation, names, cell } from "./model";
 
 const pages = process.env.NEXT_PUBLIC_PAGES === "1";
 const worker =
-  process.env.NEXT_PUBLIC_WORKER ||
-  "https://datapilot-query.jacks3456-datapilot.workers.dev";
+  typeof window !== "undefined" &&
+  window.location.hostname === "datapilot.flowradar.cc"
+    ? ""
+    : process.env.NEXT_PUBLIC_WORKER ||
+      "https://datapilot-query.jacks3456-datapilot.workers.dev";
 const Chart = dynamic(() => import("./Chart"), {
   ssr: false,
   loading: () => <div className="chart loading">加载图表…</div>,
@@ -146,7 +149,7 @@ function Result({ a }: { a: Answer }) {
           <CalendarDays />
           {period}
           <span />
-          {a.file ? "仅本机" : "单位：" + (a.unit === "分" ? "元" : "笔")}
+          {a.file ? "本机计算" : "单位：" + (a.unit === "分" ? "元" : "笔")}
           {delta && " / %"}
         </div>
         {view === "sql" ? (
@@ -229,7 +232,6 @@ export default function Page() {
   const [draft, edit] = useState(""),
     [busy, loading] = useState(false),
     [open, toggle] = useState(true);
-  const [aiChat, enableAI] = useState("");
   const [partial, write] = useState("");
   const [progress, stage] = useState("正在连接…"),
     [notice, warn] = useState(""),
@@ -265,7 +267,6 @@ export default function Page() {
         turns: [{ q: "文件概览 · " + data.name, a: analyze(data, "文件概览") }],
       });
       switchTo(id);
-      enableAI(id);
     } catch (e) {
       if (!(e instanceof DOMException && e.name === "AbortError"))
         warn(e instanceof Error ? e.message : "无法读取文件，请检查格式。");
@@ -279,9 +280,7 @@ export default function Page() {
   const chat = chats.find((c) => c.id === active);
   const turns = chat?.turns || [],
     last = turns.at(-1);
-  const useAI = !!chat?.file && aiChat === active;
   function switchTo(id: string) {
-    if (id !== active) enableAI("");
     select(id);
     edit("");
     if (innerWidth < 800) toggle(false);
@@ -315,7 +314,11 @@ export default function Page() {
       });
     loading(true);
     stage(
-      base?.file ? "正在本机计算…" : demo ? "正在读取演示数据…" : "正在连接…",
+      base?.file
+        ? "正在连接 DeepSeek…"
+        : demo
+          ? "正在读取演示数据…"
+          : "正在连接…",
     );
     switchTo(id);
     setChats((list) => [
@@ -331,11 +334,6 @@ export default function Page() {
     try {
       if (base?.file) {
         const d = base.file;
-        const counted = !profile && countQuestion(d, q);
-        if (counted) {
-          update({ q, a: counted, ai: useAI });
-          return;
-        }
         const message = (
           status: string,
           body: string,
@@ -350,16 +348,7 @@ export default function Page() {
         });
         const report = () =>
           update({ q, a: message("report", fileReport(d, prev)) });
-        if (
-          /^(请|帮我|给我)?(生成|输出|导出|写)?(一份)?(数据)?(分析)?报告[。！!]*$/.test(
-            q.replace(/\s/g, ""),
-          )
-        ) {
-          report();
-        } else if (
-          (useAI || profile) &&
-          !/^(查看缺失值|预览数据|文件概览)$/.test(q)
-        ) {
+        {
           stage(
             profile
               ? "正在识别字段含义和分析方向…"
@@ -386,16 +375,24 @@ export default function Page() {
             throw Error(
               typeof data.detail === "string"
                 ? data.detail
-                : "无法连接模型，请切换至本地分析。",
+                : "无法连接 DeepSeek，请稍后重试。",
             );
           if (data?.kind === "report") report();
           else if (data?.kind === "query" && !profile) {
             const p = data.spec;
             if (!p || typeof p !== "object")
               throw Error("缺少分析计划，请重新提问。");
-            update({ q, ai: true, a: executePlan(d, p, q) });
+            update({ q, ai: true, a: executePlan(d, p) });
           } else if (data?.kind === "compare" && !profile) {
-            update({ q, ai: true, a: compareSheets(d, data.specs, q) });
+            update({ q, ai: true, a: compareSheets(d, data.specs) });
+          } else if (data?.kind === "unionDistinct" && !profile) {
+            update({ q, ai: true, a: unionDistinct(d, data.specs) });
+          } else if (data?.kind === "overview" && !profile) {
+            update({
+              q,
+              ai: true,
+              a: analyze(d, data.missing ? "缺失值" : "概览"),
+            });
           } else if (data?.kind === "lookup" && !profile) {
             update({ q, ai: true, a: retrieveRows(d, data.spec) });
           } else if (
@@ -416,10 +413,6 @@ export default function Page() {
               a: message(data.kind, data.message, questions),
             });
           } else throw Error("模型没有返回可执行的分析计划，请换个问法。");
-        } else {
-          const prior = [...prev].reverse().find((t) => t.a?.file?.spec)?.a
-            ?.file?.spec;
-          update({ q, a: analyze(d, q, prior) });
         }
         return;
       }
@@ -498,7 +491,7 @@ export default function Page() {
           : e instanceof Error && e.name === "Error"
             ? e.message
             : e instanceof Error && e.name === "TimeoutError"
-              ? "分析超时，请重试或切换本地分析。"
+              ? "DeepSeek 分析超时，请重试。"
               : e instanceof SyntaxError
                 ? "分析服务返回的内容无法解析，请重试。"
                 : "未能获取结果，请检查网络连接后重试。",
@@ -732,7 +725,7 @@ export default function Page() {
                               q,
                               demo,
                               true,
-                              useAI && q === "识别字段含义并推荐分析方向",
+                              q === "识别字段含义并推荐分析方向",
                             )
                           }
                         >
@@ -796,28 +789,16 @@ export default function Page() {
                   <>
                     <button
                       className="ai-toggle"
-                      aria-pressed={useAI}
-                      onClick={() => {
-                        if (useAI) {
-                          enableAI("");
-                          return;
-                        }
-                        if (
-                          !confirm(
-                            "开启当前文件的 AI 分析？工作表名、列名、类型、行数、缺失和去重数、AI 模式的问题及最近 5 轮计划（含筛选条件）会发送给 DeepSeek。不会自动上传文件明细。请勿用于敏感数据。开启时和每次 AI 提问消耗 1 次模型额度，生成报告免费。",
-                          )
-                        )
-                          return;
-                        enableAI(active);
-                        void send(
+                      onClick={() =>
+                        send(
                           "识别字段含义并推荐分析方向",
                           undefined,
                           false,
                           true,
-                        );
-                      }}
+                        )
+                      }
                     >
-                      {useAI ? "切换到本地分析" : "开启 AI 读表"}
+                      解读字段
                     </button>
                     <button onClick={() => send("生成分析报告")}>
                       生成分析报告
@@ -846,9 +827,7 @@ export default function Page() {
                 onChange={(e) => edit(e.target.value)}
                 placeholder={
                   chat?.file
-                    ? useAI
-                      ? "直接提问，DeepSeek 会自动查找相关数据"
-                      : "按列名提问，或开启 AI 读表"
+                    ? "直接提问，DeepSeek 会自动查找相关数据"
                     : turns.length
                       ? "继续聊，或问个新问题…"
                       : "给 DataPilot 发消息…"
@@ -877,12 +856,7 @@ export default function Page() {
                   <Paperclip />
                 </button>
                 <ChartNoAxesCombined />
-                {chat?.file
-                  ? useAI
-                    ? "AI 读表"
-                    : "本地分析"
-                  : "DeepSeek"}{" "}
-                <span>Enter 发送</span>
+                DeepSeek <span>Enter 发送</span>
                 {busy && request.current ? (
                   <button
                     type="button"
@@ -920,9 +894,7 @@ export default function Page() {
             )}
             <div className="notice">
               {chat?.file
-                ? useAI
-                  ? "提问会将表名、字段统计、问题和近期计划发给 DeepSeek · 原始明细留在本机"
-                  : "文件在本机处理 · 开启 AI 可理解自然语言追问 · 报告在本机生成"
+                ? "DeepSeek 接收表名、字段统计、问题和近期计划 · 明细与计算留在本机"
                 : pages
                   ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}

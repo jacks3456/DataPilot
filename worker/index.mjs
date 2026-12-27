@@ -196,7 +196,9 @@ export class Planner extends DurableObject {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    const path = url.pathname;
+    const path = url.hostname === "datapilot.flowradar.cc" && url.pathname === "/"
+      ? "/DataPilot/"
+      : url.pathname;
     if (req.method === "GET" || req.method === "HEAD") {
       if (path === "/" || path === "/DataPilot")
         return Response.redirect(new URL("/DataPilot/", url), 302);

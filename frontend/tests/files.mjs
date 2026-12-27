@@ -11,22 +11,30 @@ const doc = dataset("销售.csv", [
 ]);
 test("overview, values and missing cells", () => {
   assert.equal(analyze(doc, "缺失值").rows[2].missing, 1);
-  assert.equal(analyze(doc, "金额平均值").rows[0].value, 1600 / 3);
-  assert.equal(analyze(doc, "统计行数").rows[0].value, 4);
-  assert.equal(analyze(doc, "按月统计金额总和").file.mode, "line");
-  assert.deepEqual(analyze(doc, "按地区统计金额总和").rows, [
-    { label: "华东", value: 1300 },
-    { label: "华南", value: 300 },
-  ]);
+  assert.equal(
+    calculate(doc, { metric: "金额", group: "", op: "平均值" }).rows[0].value,
+    1600 / 3,
+  );
+  assert.equal(
+    calculate(doc, { metric: "", group: "", op: "行数" }).rows[0].value,
+    4,
+  );
+  assert.equal(
+    calculate(doc, { metric: "金额", group: "", op: "非空数" }).rows[0].value,
+    3,
+  );
 });
-test("follow ups inherit filters and grouping", () => {
-  const a = analyze(doc, "按产品统计金额总和");
-  const b = analyze(doc, "只看华东", a.file.spec);
-  assert.equal(b.rows[0].value, 1200);
-  assert.equal(analyze(doc, "改成平均值", b.file.spec).rows[1].value, 100);
-  assert.equal(analyze(doc, "地区=华南，金额总和").rows[0].value, 300);
-  assert.throws(() => analyze(doc, "按城市统计金额总和"));
-  assert.throws(() => analyze(doc, "告诉我天气"));
+test("explicit filters are preserved in plans", () => {
+  const a = executePlan(doc, {
+    metric: "金额",
+    group: "产品",
+    op: "总和",
+    filter: ["地区", "华东"],
+  });
+  assert.equal(a.rows[0].value, 1200);
+  assert.throws(() =>
+    executePlan(doc, { metric: "产品", group: "", op: "行数" }),
+  );
 });
 test("text file parsers and invalid input", async () => {
   const file = await loadFile(
@@ -135,17 +143,14 @@ test("file reports keep the baseline and scoped follow-ups separate", () => {
   assert.match(report, /2025-01   650/);
   assert.match(report, /月度峰值 2025-01/);
 });
-test("explicit monthly follow-up replaces stale dimension only with a unique date", () => {
+test("only the supplied date plan can regroup results", () => {
   const spec = { metric: "金额", group: "地区", grain: "月", op: "总和" };
-  const a = calculate(doc, spec, "那换成每个月呢？");
-  assert.equal(a.file.spec.group, "日期");
+  assert.throws(() => calculate(doc, spec));
   assert.deepEqual(
-    a.rows.map((r) => r.value),
+    calculate(doc, { ...spec, group: "日期" }).rows.map((r) => r.value),
     [1300, 300],
   );
-  assert.throws(() => calculate(doc, spec, "按地区和每个月统计"));
 });
-
 import {
   workbook,
   executePlan,
@@ -197,7 +202,7 @@ test("line delimited JSON and nested cells", async () => {
   ]);
 });
 
-import { countQuestion, recoverHeaders } from "../app/files.ts";
+import { unionDistinct, recoverHeaders } from "../app/files.ts";
 test("banner above headers, saved chats and cross-sheet text counts", () => {
   const data = [
     ["Table1", "", "RMB", "RMB"],
@@ -210,14 +215,29 @@ test("banner above headers, saved chats and cross-sheet text counts", () => {
     { sheet: "基础操作", data },
     { sheet: "第二表", data: [["Brand"], ["y"], ["z"]] },
   ]);
-  assert.equal(countQuestion(w, "BU 个数是多少？").rows[0].value, 2);
-  assert.equal(
-    countQuestion(recoverHeaders(dataset("旧表", data)), "Brand有多少").rows[0]
-      .value,
-    2,
+  const specs = w.sheets.map((s) => ({
+    sheet: s.name,
+    metric: "Brand",
+    op: "去重数",
+    group: "",
+  }));
+  assert.match(unionDistinct(w, specs).summary, /3 个不同值/);
+  assert.throws(() => unionDistinct(w, [specs[0], specs[0]]));
+  assert.equal(recoverHeaders(dataset("旧表", data)).keys[0], "BU");
+});
+test("independent measures on a single source", () => {
+  const d = dataset("示例", [
+    ["名称", "数量"],
+    ["A", 2],
+    ["A", 1],
+    ["B", 2],
+  ]);
+  const result = compareSheets(d, [
+    { metric: "名称", op: "去重数" },
+    { metric: "数量", op: "总和" },
+  ]);
+  assert.deepEqual(
+    result.rows.map((r) => r.value),
+    [2, 5],
   );
-  assert.match(countQuestion(w, "Brand 个数是多少").summary, /3 个不同值/);
-  assert.equal(countQuestion(w, "基础操作中的Brand有多少")?.rows[0].value, 2);
-  assert.equal(countQuestion(w, "按 BU 统计 Brand 个数"), undefined);
-  assert.equal(countQuestion(w, "Actual有多少"), undefined);
 });

@@ -173,32 +173,22 @@ export function prompts(d: Dataset) {
     "预览数据",
   ];
 }
-export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
-  const q = question.trim(),
-    keys = d.keys;
-  const preview = /预览|明细|前\s*\d+\s*行/.test(q),
-    profile = /概览|缺失|概况|列名|字段/.test(q);
+export function analyze(
+  d: Dataset,
+  view: "概览" | "文件概览" | "缺失值" | "预览" = "概览",
+  n = 20,
+): Answer {
+  const keys = d.keys,
+    preview = view === "预览";
   const { base, info } = metadata(d);
   if (d.sheets) {
-    if (!preview && !profile) {
-      const candidates = d.sheets.filter((s) => q.includes(s.name));
-      if (candidates.length !== 1)
-        throw Error(
-          "请开启 DeepSeek 自动定位数据，或在本地问题中注明工作表名。",
-        );
-      return analyze(
-        candidates[0],
-        q,
-        prior?.sheet === candidates[0].name ? prior : undefined,
-      );
-    }
     const rows = d.sheets.map((s) => ({
       sheet: s.name,
       count: s.rows.length,
       width: s.keys.length,
       fields: preview
         ? s.rows[0]?.join(" · ") || "空表"
-        : q.includes("缺失")
+        : view === "缺失值"
           ? s.rows.reduce((n, r) => n + r.filter((x) => !x).length, 0)
           : s.keys.join("、") || "空表",
     }));
@@ -214,15 +204,14 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
           "工作表",
           "数据行",
           "列数",
-          preview ? "首行数据" : q.includes("缺失") ? "空值数" : "字段",
+          preview ? "首行数据" : view === "缺失值" ? "空值数" : "字段",
         ],
       },
       summary: "已读取全部 " + rows.length + " 张工作表。直接提问即可。",
       sql: "本地读取全部工作表，忽略空白行。",
     };
   }
-  if (preview || profile) {
-    const n = Math.min(Number(q.match(/前\s*(\d+)/)?.[1] || 20), 500);
+  {
     const rows = preview
       ? d.rows
           .slice(0, n)
@@ -259,68 +248,6 @@ export function analyze(d: Dataset, question: string, prior?: Spec): Answer {
       sql: "本地读取，忽略空白行。",
     };
   }
-  const longest = (ks: string[]) =>
-    [...ks].sort((a, b) => b.length - a.length).find((k) => q.includes(k));
-  let filter = prior?.filter;
-  const condition = q.match(/([^，,\s]+?)\s*(?:=|为|等于)\s*([^，,\s]+)/);
-  if (/全部|取消筛选/.test(q)) filter = undefined;
-  else if (condition) {
-    const key = keys.find((k) => condition[1].endsWith(k));
-    if (!key) throw Error("请用“列名=内容，问题”筛选。");
-    filter = [key, condition[2]];
-  } else if (q.startsWith("只看")) {
-    const v = q.slice(2).split(/[，,]/)[0].trim();
-    const found = keys.filter((_, i) => d.rows.some((r) => r[i] === v));
-    if (found.length !== 1)
-      throw Error("请指定筛选列，例如“地区=华东，销售额总和”。");
-    filter = [found[0], v];
-  }
-  if (/同比|环比|预测|中位|大于|小于|[<>]|排名|前\d+名|相关性/.test(q))
-    throw Error("目前支持分组、精确筛选、计数、求和、均值和最值。");
-  const op = /平均|均值/.test(q)
-    ? "平均值"
-    : /最大|最高/.test(q)
-      ? "最大值"
-      : /最小|最低/.test(q)
-        ? "最小值"
-        : /行数|多少行|几行|记录数|计数/.test(q)
-          ? "行数"
-          : /总和|求和|合计|总计|总额/.test(q)
-            ? "总和"
-            : "";
-  const metric = longest(d.numeric);
-  const grain = q.match(/按(月|年|日|天)/)?.[1];
-  const groupKey = keys.find(
-    (k) =>
-      q.includes("按" + k) || q.includes("各" + k) || q.includes(k + "分组"),
-  );
-  if (q.includes("按") && !groupKey && !grain)
-    throw Error("没有找到分组字段，请使用表中的完整列名。");
-  if (
-    !op &&
-    !metric &&
-    !groupKey &&
-    !grain &&
-    !condition &&
-    !/只看|取消筛选|全部/.test(q)
-  )
-    throw Error("请指定列名和分析方式，例如“" + prompts(d)[0] + "”。");
-  const dateGrain =
-    grain && !(groupKey && !d.dates.includes(groupKey)) ? grain : undefined;
-  const group = dateGrain
-    ? longest(d.dates) || d.dates[0]
-    : groupKey || (/整体|不分组|全部数据/.test(q) ? "" : prior?.group || "");
-  if (dateGrain && !group)
-    throw Error("按时间统计需要日期列，例如 2025-06-01。");
-  const spec: Spec = {
-    metric:
-      metric || prior?.metric || (d.numeric.length === 1 ? d.numeric[0] : ""),
-    group,
-    filter,
-    op: op || (metric ? "总和" : prior?.op || "行数"),
-    grain: dateGrain || (!groupKey && group ? prior?.grain : undefined),
-  };
-  return calculate(d, spec);
 }
 
 function metadata(d: Dataset) {
@@ -354,29 +281,22 @@ function metadata(d: Dataset) {
   return { base, info };
 }
 
-export function calculate(d: Dataset, spec: Spec, question = ""): Answer {
+export function calculate(d: Dataset, spec: Spec): Answer {
   const keys = d.keys;
   const { base, info } = metadata(d);
   if (!spec || typeof spec !== "object") throw Error("未收到有效计划。");
-  // Resolve explicit time regrouping only when the date column is unambiguous.
-  const period = question.match(/(?:每个?|按|逐)(年|月|日|天)/)?.[1];
-  if (
-    period &&
-    d.dates.length === 1 &&
-    (!spec.group || !question.includes(spec.group))
-  ) {
-    spec = {
-      ...spec,
-      group: d.dates[0],
-      grain: period === "天" ? "日" : period,
-    };
-  }
   const { group, filter, grain, order, limit } = spec;
   if (
     typeof spec.metric !== "string" ||
-    !["总和", "平均值", "最大值", "最小值", "行数", "去重数"].includes(
-      spec.op,
-    ) ||
+    ![
+      "总和",
+      "平均值",
+      "最大值",
+      "最小值",
+      "行数",
+      "去重数",
+      "非空数",
+    ].includes(spec.op) ||
     (group !== "" && !keys.includes(group)) ||
     (grain &&
       (!d.dates.includes(group) || !["年", "月", "日"].includes(grain))) ||
@@ -395,11 +315,14 @@ export function calculate(d: Dataset, spec: Spec, question = ""): Answer {
   )
     throw Error("分析计划超出支持范围，请确认列名、分组和筛选条件。");
   const distinct = spec.op === "去重数";
+  const nonempty = spec.op === "非空数";
   const count = spec.op === "行数",
     i = keys.indexOf(spec.metric),
     g = keys.indexOf(group);
-  if (distinct && i < 0) throw Error("未找到去重字段，请核对字段名称。");
-  if (!count && !distinct && !d.numeric.includes(spec.metric))
+  if (count && spec.metric) throw Error("行数计划不能指定指标。");
+  if ((nonempty || distinct) && i < 0)
+    throw Error("未找到计数字段，请核对字段名称。");
+  if (!count && !distinct && !nonempty && !d.numeric.includes(spec.metric))
     throw Error("请指定数值列：" + (d.numeric.join("、") || "未识别到数值列"));
   const codes = new Map<string, number>();
   const buckets = new Map<string, number[]>();
@@ -417,8 +340,11 @@ export function calculate(d: Dataset, spec: Spec, question = ""): Answer {
     if (distinct && !codes.has(r[i])) codes.set(r[i], codes.size);
     buckets
       .get(key)!
-      .push(count ? 1 : distinct ? codes.get(r[i])! : numeric(r[i]));
+      .push(
+        count || nonempty ? 1 : distinct ? codes.get(r[i])! : numeric(r[i]),
+      );
   }
+  if (!group && (count || distinct || nonempty) && !buckets.size) buckets.set("(空)", []);
   if (!buckets.size)
     throw Error("没有匹配的有效数据。可输入“取消筛选”或更换条件。");
   const rows: Row[] = [];
@@ -506,8 +432,7 @@ type Exchange = { q: string; a?: Answer; ai?: boolean };
 export function fileContext(d: Dataset, history: Exchange[]) {
   const schema = d.sheets
     ? {
-        schema:
-          "按问题自动匹配 sheets。query 的 spec 必须带精确 sheet。跨表分别计算用 kind=compare 和 specs 数组；明细用 kind=lookup 和 spec={sheet,fields,filter,limit}。",
+        schema: "每个计算计划使用精确工作表名和字段名。",
         sheets: d.sheets.map((s) => ({
           sheet: s.name,
           rowCount: s.rows.length,
@@ -686,7 +611,13 @@ export function fileReport(d: Dataset, history: Exchange[]): string {
   return lines.join("\n");
 }
 
-export function executePlan(d: Dataset, input: Spec, question: string): Answer {
+export function executePlan(d: Dataset, input: Spec): Answer {
+  if (
+    !input ||
+    typeof input !== "object" ||
+    (!d.sheets && input.sheet && input.sheet !== d.name)
+  )
+    throw Error("模型返回的工作表无效。");
   const { sheet, metric, group, op, filter, order, limit, grain } = input;
   const spec = {
     metric: metric ?? "",
@@ -697,21 +628,21 @@ export function executePlan(d: Dataset, input: Spec, question: string): Answer {
     limit,
     grain,
   };
-  if (!d.sheets) return calculate(d, spec, question);
+  if (!d.sheets) return calculate(d, spec);
   const source = d.sheets.find((s) => s.name === sheet);
   if (!source || !source.rows.length)
     throw Error("未定位到有效工作表，请补充要分析的业务指标。");
-  const answer = calculate(source, { ...spec, sheet }, question);
+  const answer = calculate(source, { ...spec, sheet });
   return { ...answer, summary: "来源：" + sheet + " · " + answer.summary };
 }
 
-export function compareSheets(d: Dataset, specs: Spec[], q: string): Answer {
-  if (!d.sheets || !Array.isArray(specs) || !specs.length || specs.length > 20)
+export function compareSheets(d: Dataset, specs: Spec[]): Answer {
+  if (!Array.isArray(specs) || !specs.length || specs.length > 20)
     throw Error("跨表计划需包含 1 至 20 个计算。");
-  const answers = specs.map((p) => executePlan(d, p, q));
+  const answers = specs.map((p) => executePlan(d, p));
   const rows = answers.flatMap((a, i) =>
     a.rows.map((r) => ({
-      sheet: specs[i].sheet!,
+      sheet: specs[i].sheet ?? d.name,
       metric: a.file!.title,
       label: r.label ?? "全部",
       value: r.value,
@@ -722,11 +653,13 @@ export function compareSheets(d: Dataset, specs: Spec[], q: string): Answer {
     rows: rows.slice(0, 500),
     columns: ["sheet", "metric", "label", "value"],
     truncated: rows.length > 500 || answers.some((a) => a.truncated),
-    sql: answers.map((a, i) => specs[i].sheet + " · " + a.sql).join("\n"),
+    sql: answers
+      .map((a, i) => (specs[i].sheet ?? d.name) + " · " + a.sql)
+      .join("\n"),
     params: { specs },
-    summary: "按来源分别计算，未合并加总。",
+    summary: "各项指标独立计算。",
     file: {
-      title: "跨表对比",
+      title: d.sheets ? "跨表对比" : "多指标对比",
       specs,
       period: d.name,
       mode: "table",
@@ -775,7 +708,8 @@ export function retrieveRows(
         .slice(0, limit)
         .map((r) => fields.map((k) => r[s.keys.indexOf(k)])),
     },
-    "预览前" + limit + "行",
+    "预览",
+    limit,
   );
   return {
     ...result,
@@ -813,87 +747,34 @@ export function recoverHeaders(d: Dataset): Dataset {
   return index < 0 ? d : dataset(d.name, d.rows.slice(index));
 }
 
-export function countQuestion(
-  d: Dataset,
-  question: string,
-): Answer | undefined {
-  const norm = (s: string) => s.replace(/\s+/g, "").toLowerCase();
-  const q = norm(question)
-    .replace(/[?？。！!]+$/, "")
-    .replace(/^(请问|请帮我|帮我|请)?(统计一下|统计|计算一下|计算)?/, "");
-  const matches = [];
-  for (const s of d.sheets ?? [d]) {
-    for (const [i, key] of s.keys.entries()) {
-      const field = norm(key);
-      const scoped = norm(s.name);
-      const rest = q.startsWith(scoped)
-        ? q.slice(scoped.length).replace(/^(中的?|里的?|的)/, "")
-        : q;
-      const suffix = rest.startsWith(field) ? rest.slice(field.length) : "";
-      const explicit =
-        /^的?(去重后?|不同值|唯一值|不重复的?)(个数|数量|数)?(是|有|为)?(多少个?|几个)?$/.test(
-          suffix,
-        );
-      const simple =
-        /^的?(一共|总共)?(个数|数量|种类)?(是|有|为)?(多少[个种]?|几个|几种)$/.test(
-          suffix,
-        ) ||
-        /^(个数|数量)$/.test(suffix) ||
-        ["有多少个", "有几种", "有几个", "多少个"].some(
-          (prefix) => rest === prefix + field,
-        );
-      if (
-        !explicit &&
-        (!simple ||
-          (s.numeric.includes(key) &&
-            !/个数|几个|多少个|几种|多少种/.test(suffix)))
-      )
+export function unionDistinct(d: Dataset, specs: Spec[]): Answer {
+  if (
+    !d.sheets ||
+    !Array.isArray(specs) ||
+    specs.length < 2 ||
+    specs.length > 20 ||
+    new Set(specs.map((p) => p?.sheet)).size !== specs.length ||
+    specs.some(
+      (p) => p?.op !== "去重数" || p.group || p.order || p.limit || p.grain,
+    )
+  )
+    throw Error("跨表去重需要不同工作表的独立去重计划。");
+  const answer = compareSheets(d, specs);
+  const values = new Set<string>();
+  for (const p of specs) {
+    const s: Dataset = d.sheets.find((source) => source.name === p.sheet)!;
+    const i = s.keys.indexOf(p.metric);
+    for (const row of s.rows) {
+      if (p.filter && row[s.keys.indexOf(p.filter[0])] !== p.filter[1])
         continue;
-      matches.push({ s, i, key });
+      if (row[i]) values.add(row[i]);
     }
   }
-  if (!matches.length || new Set(matches.map((m) => norm(m.key))).size !== 1)
-    return;
-  const union = new Set<string>();
-  const rows = matches.map(({ s, i }) => {
-    const values = new Set(s.rows.map((r) => r[i]).filter(Boolean));
-    for (const v of values) union.add(v);
-    return { source: s.name, value: values.size };
-  });
-  const { key, s } = matches[0];
-  const title = key + " 去重数";
-  const scope =
-    rows.length === 1
-      ? s.name
-      : "全工作簿（" + rows.length + " 张含此字段的表）";
   return {
-    ...metadata(d).base,
-    rows,
-    columns: ["source", "value"],
+    ...answer,
     summary:
-      scope +
-      " · " +
-      key +
-      " 有 " +
-      union.size +
-      " 个不同值，已排除空值。" +
-      (rows.length > 1 ? "同名值跨表只计一次。" : ""),
-    sql: "按字段原值去重，忽略空白，区分大小写。",
-    file: {
-      title,
-      period: scope,
-      mode: "table",
-      headers: ["来源", title],
-      ...(rows.length === 1
-        ? { spec: { sheet: s.name, op: "去重数", metric: key, group: "" } }
-        : {
-            specs: matches.map((m) => ({
-              sheet: m.s.name,
-              op: "去重数",
-              metric: m.key,
-              group: "",
-            })),
-          }),
-    },
+      "跨表去重后共 " + values.size + " 个不同值，忽略空白，区分大小写。",
+    sql: answer.sql + "\n跨表取并集后计数。",
+    file: { ...answer.file!, title: "跨表去重" },
   };
 }
