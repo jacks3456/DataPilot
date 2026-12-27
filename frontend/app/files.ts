@@ -344,7 +344,8 @@ export function calculate(d: Dataset, spec: Spec): Answer {
         count || nonempty ? 1 : distinct ? codes.get(r[i])! : numeric(r[i]),
       );
   }
-  if (!group && (count || distinct || nonempty) && !buckets.size) buckets.set("(空)", []);
+  if (!group && (count || distinct || nonempty) && !buckets.size)
+    buckets.set("(空)", []);
   if (!buckets.size)
     throw Error("没有匹配的有效数据。可输入“取消筛选”或更换条件。");
   const rows: Row[] = [];
@@ -776,5 +777,107 @@ export function unionDistinct(d: Dataset, specs: Spec[]): Answer {
       "跨表去重后共 " + values.size + " 个不同值，忽略空白，区分大小写。",
     sql: answer.sql + "\n跨表取并集后计数。",
     file: { ...answer.file!, title: "跨表去重" },
+  };
+}
+
+type TextPlan = { sheet?: string; field: string; label: string };
+export function textCandidates(d: Dataset, p: TextPlan) {
+  const source = d.sheets ? d.sheets.find((s) => s.name === p?.sheet) : d;
+  if (
+    !source ||
+    !p ||
+    !source.keys.includes(p.field) ||
+    !source.keys.includes(p.label) ||
+    p.field === p.label
+  )
+    throw Error("请明确需要比较的文本字段和要返回的名称字段。");
+  const i = source.keys.indexOf(p.field),
+    j = source.keys.indexOf(p.label);
+  const distinct = Array.from(
+    new Set(source.rows.map((r) => r[i]).filter(Boolean)),
+  );
+  if (!distinct.length) throw Error("判断字段没有非空内容。");
+  const context = JSON.stringify({
+    field: p.field,
+    values: distinct.map((value, id) => ({ id, value })),
+  });
+  if (distinct.length > 100 || context.length > 14000)
+    throw Error(
+      "相关文本超过单次分析范围（100 个不同值或 14000 字符）。请缩小数据范围后重试。",
+    );
+  return { source, i, j, distinct, context };
+}
+
+export function selectText(
+  d: Dataset,
+  p: TextPlan,
+  groups: { reason: string; ids: number[] }[],
+): Answer {
+  const { source, i, j, distinct } = textCandidates(d, p);
+  const reasons = new Map<string, string>();
+  if (!Array.isArray(groups)) throw Error("未获得有效的文本判断结果。");
+  for (const g of groups) {
+    if (
+      !g ||
+      typeof g.reason !== "string" ||
+      !g.reason.trim() ||
+      g.reason.length > 150 ||
+      !Array.isArray(g.ids)
+    )
+      throw Error("文本判断缺少依据。");
+    for (const id of g.ids) {
+      if (
+        !Number.isInteger(id) ||
+        id < 0 ||
+        id >= distinct.length ||
+        reasons.has(distinct[id])
+      )
+        throw Error("文本匹配编号无效，请重试。");
+      reasons.set(distinct[id], g.reason);
+    }
+  }
+  const rows = source.rows
+    .filter((r) => reasons.has(r[i]))
+    .map((r) => ({
+      label: r[j] || "（空）",
+      reason: reasons.get(r[i])!,
+      evidence: r[i],
+    }));
+  const summary = Array.from(new Set(reasons.values()))
+    .map((reason) => {
+      const names = [
+        ...new Set(rows.filter((r) => r.reason === reason).map((r) => r.label)),
+      ];
+      return (
+        reason +
+        "：" +
+        names.slice(0, 10).join("、") +
+        (names.length > 10 ? "等 " + names.length + " 项" : "") +
+        "。"
+      );
+    })
+    .join(" ");
+  return {
+    ...metadata(source).base,
+    columns: ["label", "reason", "evidence"],
+    rows: rows.slice(0, 500),
+    truncated: rows.length > 500,
+    summary: summary || "在该字段的非空文本中未找到符合条件的记录。",
+    sql:
+      "DeepSeek 判断「" +
+      p.field +
+      "」的 " +
+      distinct.length +
+      " 个不同文本值。浏览器按匹配编号取回原文和「" +
+      p.label +
+      "」，共 " +
+      rows.length +
+      " 行。空白值不参与判断。",
+    file: {
+      title: "文本筛选结果",
+      period: source.name,
+      mode: "table",
+      headers: [p.label, "判断依据", p.field + "（原文）"],
+    },
   };
 }

@@ -241,3 +241,37 @@ test("independent measures on a single source", () => {
     [2, 5],
   );
 });
+
+import { textCandidates, selectText } from "../app/files.ts";
+test("text selection exposes only candidate values and preserves ties and evidence", () => {
+  const d = dataset("private", [
+    ["对象", "条件", "联系信息"],
+    ["甲", "高", "secret"],
+    ["乙", "低", "secret"],
+    ["丙", "高", "secret"],
+    ["丁", "", "secret"],
+  ]);
+  const p = { field: "条件", label: "对象" };
+  const { context, distinct } = textCandidates(d, p);
+  assert.deepEqual(distinct, ["高", "低"]);
+  assert.doesNotMatch(context, /secret|private|联系信息|甲|乙|丙/);
+  const a = selectText(d, p, [{ ids: [0], reason: "最高" }]);
+  assert.deepEqual(
+    a.rows.map((r) => r.label),
+    ["甲", "丙"],
+  );
+  assert.equal(a.rows[0].evidence, "高");
+  assert.equal(selectText(d, p, []).rows.length, 0);
+  assert.throws(() => selectText(d, p, [{ ids: [2], reason: "高" }]));
+  assert.throws(() => selectText(d, p, [{ ids: [0, 0], reason: "高" }]));
+  assert.throws(() => textCandidates(d, { ...p, field: "不存在" }));
+  assert.throws(() =>
+    textCandidates(
+      dataset("large", [
+        ["对象", "条件"],
+        ...Array.from({ length: 101 }, (_, i) => ["A", i]),
+      ]),
+      p,
+    ),
+  );
+});

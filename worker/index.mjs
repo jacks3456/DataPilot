@@ -42,7 +42,7 @@ export class Planner extends DurableObject {
     const file = new URL(req.url).pathname === "/api/file-plan";
     if (
       file &&
-      (!["profile", "query"].includes(file_task) || typeof context !== "string")
+      (!["profile", "query", "select"].includes(file_task) || typeof context !== "string")
     )
       return reply({ detail: "文件分析参数无效" }, 400);
     if (

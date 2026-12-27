@@ -698,3 +698,13 @@ header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; 
 .report { padding: 20px; border: 1px solid var(--edge); border-radius: 16px; }
 .report button { gap: 6px; border-radius: 10px; padding: 8px 12px; margin-bottom: 16px; }
 .report .prose { font-size: 14px; font-variant-numeric: tabular-nums; }
+
+.file-results :is(td, th) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 7em;
+  max-width: 36em;
+  text-align: left;
+  line-height: 1.6;
+  vertical-align: top;
+}

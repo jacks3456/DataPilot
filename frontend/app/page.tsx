@@ -37,6 +37,8 @@ import {
   executePlan,
   compareSheets,
   retrieveRows,
+  textCandidates,
+  selectText,
   fileContext,
   fileReport,
 } from "./files";
@@ -168,7 +170,7 @@ function Result({ a }: { a: Answer }) {
           </div>
         ) : view === "table" || table ? (
           <div className="grid">
-            <table>
+            <table className={a.file ? "file-results" : undefined}>
               <thead>
                 <tr>
                   {a.columns.map((k, i) => (
@@ -354,30 +356,76 @@ export default function Page() {
               ? "正在识别字段含义和分析方向…"
               : "正在理解追问并生成计算计划…",
           );
-          const response = await fetch(
-            (pages ? worker : "") + "/api/file-plan",
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                file_task: profile ? "profile" : "query",
-                question: q,
-                context: fileContext(d, prev),
-              }),
-              signal: AbortSignal.any([
-                controller.signal,
-                AbortSignal.timeout(50000),
-              ]),
-            },
-          );
-          const data = await response.json();
-          if (!response.ok)
-            throw Error(
-              typeof data.detail === "string"
-                ? data.detail
-                : "无法连接 DeepSeek，请稍后重试。",
+          const requestPlan = async (
+            file_task: "profile" | "query" | "select",
+            context: string,
+          ) => {
+            const response = await fetch(
+              (pages ? worker : "") + "/api/file-plan",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  file_task,
+                  question: q,
+                  context,
+                }),
+                signal: AbortSignal.any([
+                  controller.signal,
+                  AbortSignal.timeout(50000),
+                ]),
+              },
             );
-          if (data?.kind === "report") report();
+            const data = await response.json();
+            if (!response.ok)
+              throw Error(
+                typeof data.detail === "string"
+                  ? data.detail
+                  : "无法连接 DeepSeek，请稍后重试。",
+              );
+            return data;
+          };
+          const data = await requestPlan(
+            profile ? "profile" : "query",
+            fileContext(d, prev),
+          );
+          if (data?.kind === "semantic" && !profile) {
+            const { distinct, context, source } = textCandidates(d, data.spec);
+            if (
+              !confirm(
+                "需要判断" +
+                  (d.sheets ? "「" + source.name + "」中" : "") +
+                  "「" +
+                  data.spec.field +
+                  "」的文本含义。允许将这一列的 " +
+                  distinct.length +
+                  " 个不同非空值发送给 DeepSeek 吗？将额外使用一次模型额度。若内容敏感，请取消。",
+              )
+            ) {
+              update({
+                q,
+                a: message(
+                  "clarify",
+                  "未发送文本内容。仅凭字段统计无法完成此次判断。",
+                ),
+              });
+              return;
+            }
+            stage("正在比较文本并核对匹配记录…");
+            const selection = await requestPlan("select", context);
+            if (
+              selection?.kind === "clarify" &&
+              typeof selection.message === "string"
+            )
+              update({ q, ai: true, a: message("clarify", selection.message) });
+            else if (selection?.kind === "selection")
+              update({
+                q,
+                ai: true,
+                a: selectText(d, data.spec, selection.groups),
+              });
+            else throw Error("未获得可核对的文本筛选结果，请重试。");
+          } else if (data?.kind === "report") report();
           else if (data?.kind === "query" && !profile) {
             const p = data.spec;
             if (!p || typeof p !== "object")
@@ -894,7 +942,7 @@ export default function Page() {
             )}
             <div className="notice">
               {chat?.file
-                ? "DeepSeek 接收表名、字段统计、问题和近期计划 · 明细与计算留在本机"
+                ? "DeepSeek 接收问题、字段统计和近期计划 · 文本内容经确认后发送"
                 : pages
                   ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}
