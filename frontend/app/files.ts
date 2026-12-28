@@ -438,6 +438,31 @@ export function calculate(d: Dataset, spec: Spec): Answer {
 }
 
 type Exchange = { q: string; a?: Answer; ai?: boolean };
+// Older unfiltered lookups omitted selection. Only recover a reproducible list on its original sheet.
+function selectionFor(d: Dataset, a?: Answer): Answer["selection"] {
+  if (a?.selection) return a.selection;
+  if (!a?.file || !["数据预览", "记录详情"].includes(a.file.title) || a.where)
+    return;
+  const p = a.params as Parameters<typeof retrieveRows>[1];
+  if (!Array.isArray(p?.fields) || p.filter) return;
+  const source = d.sheets ? d.sheets.find((s) => s.name === p.sheet) : d;
+  if (!source || (p.sheet && source.name !== p.sheet)) return;
+  try {
+    const replay = retrieveRows(source, p);
+    if (
+      a.summary !== replay.summary ||
+      JSON.stringify(a.rows) !== JSON.stringify(replay.rows)
+    )
+      return;
+    return {
+      kind: "lookup",
+      sheet: p.sheet,
+      indices: source.rows.map((_, i) => i),
+    };
+  } catch {
+    return;
+  }
+}
 export function fileContext(d: Dataset, history: Exchange[], question = "") {
   // Only report literal values already present in the question, never neighboring cells.
   const hits = new Map<
@@ -478,15 +503,16 @@ export function fileContext(d: Dataset, history: Exchange[], question = "") {
   const recent = history
     .filter((t) => t.ai && t.a)
     .slice(-8)
+    .map((t) => ({ ...t, selection: selectionFor(d, t.a) }))
     .map((t) => ({
       question: t.q,
       where: t.a?.where,
-      selection: t.a?.selection
+      selection: t.selection
         ? {
-            sheet: t.a.selection.sheet,
-            kind: t.a.selection.kind,
-            field: t.a.selection.field,
-            matched: t.a.selection.indices.length,
+            sheet: t.selection.sheet,
+            kind: t.selection.kind,
+            field: t.selection.field,
+            matched: t.selection.indices.length,
           }
         : undefined,
       spec: t.a?.file?.spec,
@@ -1170,14 +1196,14 @@ export async function runPlan(
     };
   }
   const recent = history.filter((t) => t.ai && t.a?.status === "ok").slice(-8);
-  if (recent.at(-1)?.a?.selection && !plan.scope && plan.kind !== "overview") {
+  const lastSelection = selectionFor(d, recent.at(-1)?.a);
+  if (lastSelection && !plan.scope && plan.kind !== "overview") {
     const result = await resolveScope?.(JSON.stringify(recent.map((t) => t.q)));
     if (result?.scope !== "previous" && result?.scope !== "all")
       throw Error("无法确定查询范围，请说明是沿用上轮筛选还是查询全表。");
     plan = { ...plan, scope: result.scope };
   }
-  const previous =
-    plan.scope === "previous" ? recent.at(-1)?.a?.selection : undefined;
+  const previous = plan.scope === "previous" ? lastSelection : undefined;
   if (plan.scope === "previous" && !previous)
     throw Error("上次结果没有可复用的明细范围，请说明筛选条件。");
   const where = plan.where ?? plan.spec?.where;
@@ -1319,6 +1345,7 @@ export async function runPlan(
     filter ||
     where ||
     plan.kind === "semantic" ||
+    plan.kind === "lookup" ||
     (p.group && p.limit)
   ) {
     a.selection = {

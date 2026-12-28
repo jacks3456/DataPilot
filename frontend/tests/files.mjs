@@ -503,3 +503,38 @@ test("missing scope is resolved without leaking indexed rows or silently widenin
   }));
   assert.equal(b.rows[0].value, 9);
 });
+test("unfiltered list retains all matched rows across a semantic follow-up, including restored histories", async () => {
+  const d = { ...fixture, sheets: [fixture, { ...fixture, name: "other" }] };
+  const a = await runPlan(d, [], {
+    kind: "lookup",
+    scope: "all",
+    spec: { sheet: "local", fields: ["编号"], limit: 2 },
+  });
+  assert.deepEqual(a.selection.indices, [0, 1, 2, 3]);
+  for (const prior of [a, { ...a, selection: undefined }]) {
+    const history = remember(prior);
+    assert.equal(
+      JSON.parse(fileContext(d, history)).history[0].selection.matched,
+      4,
+    );
+    const next = await runPlan(
+      d,
+      history,
+      {
+        kind: "semantic",
+        scope: "previous",
+        spec: { field: "等级", label: "编号" },
+      },
+      async () => ({
+        kind: "selection",
+        groups: [{ ids: [0, 2], reason: "高" }],
+      }),
+    );
+    assert.deepEqual(next.selection.indices, [0, 2, 3]);
+    assert.equal((await runPlan(d, remember(next), sumPlan)).rows[0].value, 8);
+  }
+  await assert.rejects(
+    runPlan(d, remember({ ...a, selection: undefined, rows: [] }), sumPlan),
+    /明细范围/,
+  );
+});
