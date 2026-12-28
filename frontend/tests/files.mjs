@@ -483,3 +483,23 @@ test("semantic projections keep requested output fields without sending them for
   );
   assert.equal(result.file.headers.at(-1), "份数");
 });
+
+test("missing scope is resolved without leaking indexed rows or silently widening", async () => {
+  const prev = remember(
+    await runPlan(fixture, [], {
+      kind: "lookup",
+      spec: { fields: ["编号"], filter: ["类别", "A"] },
+    }),
+  );
+  const plan = { kind: "query", spec: sumPlan.spec };
+  await assert.rejects(runPlan(fixture, prev, plan), /范围/);
+  const a = await runPlan(fixture, prev, plan, undefined, async (ctx) => {
+    assert.deepEqual(JSON.parse(ctx), ["上轮"]);
+    return { scope: "previous" };
+  });
+  assert.equal(a.rows[0].value, 6);
+  const b = await runPlan(fixture, prev, plan, undefined, async () => ({
+    scope: "all",
+  }));
+  assert.equal(b.rows[0].value, 9);
+});

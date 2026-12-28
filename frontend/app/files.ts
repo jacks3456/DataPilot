@@ -1058,6 +1058,7 @@ export async function runPlan(
     direction?: "min" | "max";
     levels?: { id: number; rank: number; reason: string }[];
   }>,
+  resolveScope?: (context: string) => Promise<{ scope?: string }>,
 ): Promise<Answer> {
   plan = unwrapModel(plan);
   if (!plan || (plan.scope && !["previous", "all"].includes(plan.scope)))
@@ -1087,6 +1088,13 @@ export async function runPlan(
           ? ({ ...base, filter: undefined } as Spec)
           : plan.aggregate,
     };
+  }
+  const recent = history.filter((t) => t.ai && t.a).slice(-5);
+  if (recent.at(-1)?.a?.selection && !plan.scope && plan.kind !== "overview") {
+    const result = await resolveScope?.(JSON.stringify(recent.map((t) => t.q)));
+    if (result?.scope !== "previous" && result?.scope !== "all")
+      throw Error("无法确定查询范围，请说明是沿用上轮筛选还是查询全表。");
+    plan = { ...plan, scope: result.scope };
   }
   const previous =
     plan.scope === "previous"

@@ -33,7 +33,8 @@ import {
   recoverHeaders,
   loadFile,
   prompts,
-  runPlan, unwrapModel,
+  runPlan,
+  unwrapModel,
   fileContext,
   fileReport,
 } from "./files";
@@ -352,7 +353,7 @@ export default function Page() {
               : "正在理解追问并生成计算计划…",
           );
           const requestPlan = async (
-            file_task: "profile" | "query" | "select",
+            file_task: "profile" | "query" | "select" | "scope",
             context: string,
           ) => {
             const response = await fetch(
@@ -386,10 +387,19 @@ export default function Page() {
           );
           if (data?.kind === "report") report();
           else if (!profile && data?.kind !== "clarify") {
-            const a = await runPlan(d, prev, data, async (context) => {
-              stage("正在比较文本并核对匹配记录…");
-              return requestPlan("select", context);
-            });
+            const a = await runPlan(
+              d,
+              prev,
+              data,
+              async (context) => {
+                stage("正在比较文本并核对匹配记录…");
+                return requestPlan("select", context);
+              },
+              async (context) => {
+                stage("正在核对本轮查询范围…");
+                return requestPlan("scope", context);
+              },
+            );
             update({ q, ai: true, a });
           } else if (
             (data?.kind === "clarify" ||
@@ -890,7 +900,7 @@ export default function Page() {
             )}
             <div className="notice">
               {chat?.file
-                ? "DeepSeek 接收问题、字段统计和近期计划。文本分析会自动发送相关列的去重文本，额外调用一次。请勿提交敏感数据。"
+                ? "DeepSeek 接收问题、字段统计和近期计划。文本分析会自动发送相关列的去重文本。文本判断和范围核对可能额外调用模型。请勿提交敏感数据。"
                 : pages
                   ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}

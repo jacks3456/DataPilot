@@ -1,7 +1,7 @@
 import assets from "./assets.mjs";
 import { DurableObject } from "cloudflare:workers";
 import { valid, reserve, execute, readChat } from "./query.mjs";
-import { prompt, chatPrompt, filePrompt, fileSelectPrompt, snapshot } from "./generated.mjs";
+import { prompt, chatPrompt, filePrompt, fileSelectPrompt, fileScopePrompt, snapshot } from "./generated.mjs";
 
 const headers = {
   "access-control-allow-origin": "https://jacks3456.github.io",
@@ -42,7 +42,7 @@ export class Planner extends DurableObject {
     const file = new URL(req.url).pathname === "/api/file-plan";
     if (
       file &&
-      (!["profile", "query", "select"].includes(file_task) || typeof context !== "string")
+      (!["profile", "query", "select", "scope"].includes(file_task) || typeof context !== "string")
     )
       return reply({ detail: "文件分析参数无效" }, 400);
     if (
@@ -140,7 +140,7 @@ export class Planner extends DurableObject {
               {
                 role: "system",
                 content: task
-                  ? (task === "select" ? fileSelectPrompt : filePrompt)
+                  ? (task === "scope" ? fileScopePrompt : task === "select" ? fileSelectPrompt : filePrompt)
                   : chat
                     ? chatPrompt
                     : prompt +
