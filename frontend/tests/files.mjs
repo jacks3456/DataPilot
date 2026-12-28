@@ -595,3 +595,122 @@ test("regroup confirms scope and scalar totals retain the visible list order", a
   );
   assert.deepEqual(grouped.selection.indices, [0, 2]);
 });
+const cross = workbook("test", [
+  {
+    sheet: "A",
+    data: [
+      ["键", "分类"],
+      ["X", "甲"],
+      ["X", "甲"],
+      ["Z", "乙"],
+    ],
+  },
+  {
+    sheet: "B",
+    data: [
+      ["编号", "值"],
+      ["x", 2],
+      ["x", 3],
+      ["Z", 7],
+      ["W", 1],
+    ],
+  },
+]);
+test("intersection, difference and independent filters preserve source identity", async () => {
+  const specs = [
+    { sheet: "A", metric: "键", op: "去重数" },
+    { sheet: "B", metric: "编号", op: "去重数" },
+  ];
+  const common = await runPlan(cross, [], {
+    kind: "intersection",
+    ignoreCase: true,
+    specs,
+  });
+  assert.deepEqual(common.rows, [{ item: "X" }, { item: "Z" }]);
+  assert.deepEqual(
+    (await runPlan(cross, [], { kind: "difference", specs })).rows,
+    [{ item: "X" }],
+  );
+  const compare = await runPlan(cross, [], {
+    kind: "compare",
+    specs: [
+      {
+        sheet: "A",
+        spec: { op: "行数", metric: "" },
+        where: { field: "分类", op: "eq", value: "甲" },
+      },
+      {
+        sheet: "B",
+        where: { field: "值", op: "gte", value: 3 },
+        spec: { metric: "值", op: "总和" },
+      },
+    ],
+  });
+  assert.deepEqual(
+    compare.rows.map((r) => r.value),
+    [2, 10],
+  );
+});
+test("link previous keys without multiplying records, then reuse all matching rows", async () => {
+  const a = await runPlan(cross, [], {
+    kind: "lookup",
+    spec: { sheet: "A", fields: ["键"], filter: ["分类", "甲"] },
+  });
+  const b = await runPlan(cross, remember(a), {
+    kind: "query",
+    scope: "previous",
+    link: { from: "键", to: "编号", ignoreCase: true },
+    spec: { sheet: "B", metric: "值", op: "总和" },
+  });
+  assert.equal(b.rows[0].value, 5);
+  assert.deepEqual(b.selection.indices, [0, 1]);
+  assert.equal(b.selection.sheet, "B");
+});
+test("distinct list retains the rows belonging to the selected item", async () => {
+  const a = await runPlan(cross, [], {
+    kind: "lookup",
+    spec: { sheet: "B", fields: ["编号"], distinct: true },
+  });
+  assert.deepEqual(a.rows, [{ c0: "x" }, { c0: "Z" }, { c0: "W" }]);
+  const b = await runPlan(cross, remember(a), {
+    kind: "query",
+    scope: "previous",
+    position: 1,
+    spec: { metric: "值", op: "总和" },
+  });
+  assert.equal(b.rows[0].value, 5);
+});
+test("comparison resolves unique case variants per sheet and rejects ambiguous variants", async () => {
+  const plan = {
+    kind: "compare",
+    scope: "all",
+    specs: [
+      { sheet: "A", metric: "", op: "行数", filter: ["键", "X"] },
+      {
+        sheet: "B",
+        metric: "值",
+        op: "总和",
+        where: { all: [{ field: "编号", op: "eq", value: "X" }] },
+      },
+    ],
+  };
+  const a = await runPlan(cross, [], plan);
+  assert.deepEqual(
+    a.rows.map((r) => r.value),
+    [2, 5],
+  );
+  assert.equal(a.file.specs[1].where.all[0].value, "x");
+  const d = {
+    ...cross,
+    sheets: [
+      cross.sheets[0],
+      dataset("B", [
+        ["编号", "值"],
+        ["ab", 1],
+        ["AB", 2],
+      ]),
+    ],
+  };
+  plan.specs[1].where.all[0].value = "Ab";
+  await assert.rejects(runPlan(d, [], plan), /大小写/);
+});

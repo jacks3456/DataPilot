@@ -10,6 +10,7 @@ export type Dataset = {
   dates: string[];
 };
 export type Spec = {
+  where?: Condition;
   sheet?: string;
   metric: string;
   group: string;
@@ -520,7 +521,11 @@ export function fileContext(d: Dataset, history: Exchange[], question = "") {
       }
     }
   }
+  const schemaWords = new Set(
+    (d.sheets ?? [d]).flatMap((s) => [s.name, ...s.keys]),
+  );
   const exactMatches = [...hits.values()]
+    .filter((h) => !schemaWords.has(h.value))
     .sort((a, b) => b.value.length - a.value.length)
     .slice(0, 10);
   const schema = d.sheets
@@ -796,10 +801,57 @@ export function executePlan(d: Dataset, input: Spec): Answer {
   return { ...answer, summary: "来源：" + sheet + " · " + answer.summary };
 }
 
-export function compareSheets(d: Dataset, specs: Spec[]): Answer {
+// Resolve an unambiguous spelling per source. Keep exact values and never merge variants.
+function alignComparison(s: Dataset, p: Spec): Spec {
+  function spelling(field: string, value: string) {
+    const j = s.keys.indexOf(field);
+    if (j < 0 || typeof value !== "string" || !value) return value;
+    const key = value.toLowerCase();
+    const forms = new Set<string>();
+    for (const row of s.rows) {
+      if (row[j] === value) return value;
+      if (row[j].toLowerCase() === key) forms.add(row[j]);
+    }
+    if (forms.size > 1) throw Error("同一字段存在多种大小写，请明确原始取值。");
+    return [...forms][0] ?? value;
+  }
+  function align(c: Condition): Condition {
+    if ("all" in c) return { all: c.all.map(align) };
+    if ("any" in c) return { any: c.any.map(align) };
+    if ("not" in c) return c;
+    return c.op === "eq" && typeof c.value === "string"
+      ? { ...c, value: spelling(c.field, c.value) }
+      : c;
+  }
+  const out = { ...p };
+  if (p.where) {
+    compileCondition(s, p.where);
+    out.where = align(p.where);
+  }
+  if (Array.isArray(p.filter) && p.filter.length === 2)
+    out.filter = [p.filter[0], spelling(...p.filter)];
+  return out;
+}
+export function compareSheets(
+  d: Dataset,
+  specs: Spec[],
+  alignCase = true,
+): Answer {
   if (!Array.isArray(specs) || !specs.length || specs.length > 20)
     throw Error("跨表计划需包含 1 至 20 个计算。");
-  const answers = specs.map((p) => executePlan(d, p));
+  if (alignCase && d.sheets && new Set(specs.map((p) => p.sheet)).size > 1)
+    specs = specs.map((p) => {
+      const src = d.sheets!.find((s) => s.name === p.sheet);
+      return src ? alignComparison(src, p) : p;
+    });
+  const answers = specs.map((p) => {
+    if (!p?.where) return executePlan(d, p);
+    const src = d.sheets ? d.sheets.find((s) => s.name === p.sheet) : d;
+    if (!src) throw Error("每个对比项都需要真实工作表名。");
+    const rows = src.rows.filter(compileCondition(src, p.where));
+    const answer = executePlan({ ...src, rows }, p);
+    return { ...answer, sql: JSON.stringify(p.where) + " " + answer.sql };
+  });
   const rows = answers.flatMap((a, i) =>
     a.rows.map((r) => ({
       sheet: specs[i].sheet ?? d.name,
@@ -933,7 +985,12 @@ export function recoverHeaders(d: Dataset): Dataset {
   return index < 0 ? d : dataset(d.name, d.rows.slice(index));
 }
 
-export function unionDistinct(d: Dataset, specs: Spec[]): Answer {
+export function unionDistinct(
+  d: Dataset,
+  specs: Spec[],
+  kind = "unionDistinct",
+  ignoreCase = false,
+): Answer {
   if (
     !d.sheets ||
     !Array.isArray(specs) ||
@@ -945,23 +1002,54 @@ export function unionDistinct(d: Dataset, specs: Spec[]): Answer {
     )
   )
     throw Error("跨表去重需要不同工作表的独立去重计划。");
-  const answer = compareSheets(d, specs);
-  const values = new Set<string>();
-  for (const p of specs) {
-    const s: Dataset = d.sheets.find((source) => source.name === p.sheet)!;
-    const i = s.keys.indexOf(p.metric);
-    for (const row of s.rows) {
-      if (p.filter && row[s.keys.indexOf(p.filter[0])] !== p.filter[1])
+  const answer = compareSheets(d, specs, false);
+  const sets = specs.map((p) => {
+    const src = d.sheets!.find((s) => s.name === p.sheet)!;
+    const test = p.where ? compileCondition(src, p.where) : () => true;
+    const index = src.keys.indexOf(p.metric);
+    if (index < 0) throw Error("未找到集合字段");
+    const values = new Map<string, string>();
+    for (const row of src.rows) {
+      if (
+        !test(row) ||
+        (p.filter && row[src.keys.indexOf(p.filter[0])] !== p.filter[1])
+      )
         continue;
-      if (row[i]) values.add(row[i]);
+      const v = row[index];
+      if (v) values.set(ignoreCase ? v.toLowerCase() : v, v);
+    }
+    return values;
+  });
+  const values = new Map(sets[0]);
+  if (kind === "unionDistinct") {
+    for (const set of sets.slice(1)) for (const [k, v] of set) values.set(k, v);
+  } else {
+    for (const k of values.keys()) {
+      const keep =
+        kind === "intersection"
+          ? sets.every((set) => set.has(k))
+          : sets.slice(1).every((set) => !set.has(k));
+      if (!keep) values.delete(k);
     }
   }
+  const name =
+    kind === "intersection"
+      ? "跨表交集"
+      : kind === "difference"
+        ? "首表独有"
+        : "跨表去重";
+  const rule = ignoreCase ? "忽略大小写" : "区分大小写";
   return {
     ...answer,
     summary:
-      "跨表去重后共 " + values.size + " 个不同值，忽略空白，区分大小写。",
-    sql: answer.sql + "\n跨表取并集后计数。",
-    file: { ...answer.file!, title: "跨表去重" },
+      name + "后共 " + values.size + " 个不同值，忽略空白，" + rule + "。",
+    sql: answer.sql + "\n" + name + " · " + rule,
+    rows: Array.from(values.values())
+      .slice(0, 500)
+      .map((item) => ({ item })),
+    columns: ["item"],
+    truncated: values.size > 500,
+    file: { ...answer.file!, title: name, headers: [specs[0].metric] },
   };
 }
 
@@ -1177,6 +1265,9 @@ export function compileCondition(d: Dataset, root: Condition) {
 }
 
 export type ModelPlan = {
+  sheet?: string;
+  link?: { from: string; to: string; ignoreCase?: boolean };
+  ignoreCase?: boolean;
   position?: number;
   where?: Condition;
   chart?: "pie" | "bar" | "line" | "table";
@@ -1193,6 +1284,7 @@ export type ModelPlan = {
     field?: string;
     label?: string;
     fields?: string[];
+    distinct?: boolean;
   };
   aggregate?: Spec;
 };
@@ -1241,6 +1333,35 @@ export async function runPlan(
     };
   }
   const recent = history.filter((t) => t.ai && t.a?.status === "ok").slice(-8);
+  if (plan.sheet && plan.spec && !plan.spec.sheet)
+    plan = { ...plan, spec: { ...plan.spec, sheet: plan.sheet } };
+  if (plan.link && plan.scope !== "previous")
+    throw Error("跨表引用上次记录必须用 previous。");
+  if (
+    plan.specs &&
+    recent.at(-1)?.a?.file?.specs &&
+    !recent.at(-1)?.a?.selection &&
+    plan.scope === "previous"
+  )
+    plan = { ...plan, scope: "all" };
+  if (Array.isArray(plan.specs))
+    plan = {
+      ...plan,
+      specs: plan.specs.map((x) => {
+        const { spec, ...outer } = x as Spec & { spec?: Spec };
+        if (!spec) return x;
+        if (
+          Object.keys(spec).some(
+            (k) =>
+              Object.hasOwn(outer, k) &&
+              JSON.stringify(spec[k as keyof Spec]) !==
+                JSON.stringify(outer[k as keyof Spec]),
+          )
+        )
+          throw Error("对比项中存在冲突的字段或条件。");
+        return { ...outer, ...spec };
+      }),
+    };
   const lastSelection = selectionFor(d, recent.at(-1)?.a);
   const regroup =
     resolveScope &&
@@ -1263,25 +1384,60 @@ export async function runPlan(
   const where = plan.where ?? plan.spec?.where;
   if (plan.where && plan.spec?.where)
     throw Error("请将多个筛选合并为一个条件组。");
-  if (where && ["overview", "unionDistinct"].includes(plan.kind))
-    throw Error("当前操作不支持附加条件。");
-  if (plan.specs?.some((x) => x && "where" in x))
-    throw Error("对比的公共筛选请写在最外层 where。");
-  if (plan.kind === "overview")
+  if (plan.kind === "overview") {
+    if (where) throw Error("当前操作不支持附加条件。");
     return analyze(d, plan.missing ? "缺失值" : "概览");
-  if (plan.kind === "unionDistinct" && !previous)
-    return unionDistinct(d, plan.specs!);
-  if (plan.kind === "compare" && !previous && !where)
-    return compareSheets(d, plan.specs!);
+  }
+  if (
+    ["compare", "unionDistinct", "intersection", "difference"].includes(
+      plan.kind,
+    ) &&
+    !previous
+  ) {
+    if (!Array.isArray(plan.specs) || !plan.specs.length)
+      throw Error("请用顶层 specs 数组，每项包含 sheet、metric、op。");
+    const specs = plan.specs.map((x) =>
+      where ? { ...x, where: x.where ? { all: [where, x.where] } : where } : x,
+    );
+    return plan.kind === "compare"
+      ? compareSheets(d, specs)
+      : unionDistinct(d, specs, plan.kind, plan.ignoreCase);
+  }
   const p = plan.spec ?? {};
   if (plan.kind === "query" && !p.op && Array.isArray(p.fields))
     plan = { ...plan, kind: "lookup" };
   const sheet = p.sheet || previous?.sheet || plan.specs?.[0]?.sheet;
   if (!d.sheets && sheet && sheet !== d.name) throw Error("未找到指定工作表。");
   const source = d.sheets ? d.sheets.find((s) => s.name === sheet) : d;
-  if (!source || (previous && previous.sheet !== sheet))
+  if (!source || (previous && previous.sheet !== sheet && !plan.link))
     throw Error("请确认查询与上次筛选使用同一工作表。");
   let ids = previous ? previous.indices.slice() : source.rows.map((_, i) => i);
+  if (plan.link) {
+    const origin = d.sheets?.find((s) => s.name === previous?.sheet);
+    const { from, to, ignoreCase } = plan.link;
+    if (
+      !origin ||
+      !previous ||
+      sheet === previous.sheet ||
+      !origin.keys.includes(from) ||
+      !source.keys.includes(to) ||
+      plan.position ||
+      p.position ||
+      !["query", "lookup"].includes(plan.kind)
+    )
+      throw Error("需要两个不同来源和有效的关联字段。");
+    const norm = (x: string) => (ignoreCase ? x.toLowerCase() : x);
+    const values = new Set(
+      previous.indices
+        .map((i) => norm(origin.rows[i][origin.keys.indexOf(from)]))
+        .filter(Boolean),
+    );
+    const j = source.keys.indexOf(to);
+    ids = source.rows.flatMap((row, i) =>
+      values.has(norm(row[j])) ? [i] : [],
+    );
+    if (!ids.length) throw Error("没有匹配的关联记录。");
+  }
   const position = plan.position ?? p.position;
   if (position !== undefined) {
     // A scalar total can sit between the visible list and an ordinal question.
@@ -1314,7 +1470,16 @@ export async function runPlan(
       position > ids.length
     )
       throw Error("请指定上轮明细名单中可见的有效位置。");
-    ids = [ids[position - 1]];
+    const distinctKey =
+      last.selection?.kind === "lookup" &&
+      (last.params as { distinct?: boolean }).distinct
+        ? last.file?.headers[0]
+        : undefined;
+    if (distinctKey) {
+      const j = source.keys.indexOf(distinctKey);
+      if (j < 0) throw Error("未定位到上轮分组字段。");
+      ids = ids.filter((i) => source.rows[i][j] === last.rows[position - 1].c0);
+    } else ids = [ids[position - 1]];
   }
   if (where) {
     const test = compileCondition(source, where);
@@ -1420,6 +1585,26 @@ export async function runPlan(
       ids = ids.filter(
         (i) => source.rows[i][source.keys.indexOf(filter[0])] === filter[1],
       );
+    if (
+      plan.kind === "lookup" &&
+      p.fields?.length === 1 &&
+      (p.distinct === true ||
+        (previous &&
+          recent.at(-1)?.a?.file?.spec?.op === "去重数" &&
+          recent.at(-1)?.a?.file?.spec?.metric === p.fields[0] &&
+          p.distinct !== false))
+    ) {
+      const j = source.keys.indexOf(p.fields[0]);
+      ids = ids.filter((i) => !!source.rows[i][j]);
+      const unique = [...new Set(ids.map((i) => source.rows[i][j]))];
+      const limit = p.limit ?? 500;
+      a.rows = unique.slice(0, limit).map((c0) => ({ c0 }));
+      a.params = { ...p, distinct: true };
+      a.truncated = unique.length > limit;
+      a.summary =
+        "去重后 " + unique.length + " 项，匹配 " + ids.length + " 行。";
+      a.sql += " · 按 " + p.fields[0] + " 去重，忽略空白";
+    }
     if (plan.kind === "query" && p.group && p.limit) {
       if (a.truncated || p.grain) return a;
       const groupIndex = source.keys.indexOf(p.group);
@@ -1449,6 +1634,16 @@ export async function runPlan(
   }
   const prefix =
     (sheet ? sheet + " · " : "") +
+    (plan.link
+      ? previous?.sheet +
+        "." +
+        plan.link.from +
+        " → " +
+        plan.link.to +
+        " 匹配 " +
+        ids.length +
+        " 行 · "
+      : "") +
     (position ? "上轮第 " + position + " 项 · " : "") +
     (previous ? "沿用上轮 " + previous.indices.length + " 条记录 · " : "") +
     (where ? "筛选后 " + ids.length + " 行 · " : "");
@@ -1552,6 +1747,7 @@ export function reviewFacts(a: Answer) {
   }
   if (
     a.file?.specs &&
+    a.columns.includes("value") &&
     !a.truncated &&
     a.rows.length <= 10 &&
     a.file.specs.every((s) => !s.group)
@@ -1624,6 +1820,20 @@ export async function analyzeQuestion(
   for (let pass = 0; pass < 2; pass++) {
     stage(pass ? "正在修正分析计划…" : "正在理解问题和筛选范围…");
     const payload = JSON.parse(schema);
+    const lastSpecs = payload.history.at(-1)?.specs;
+    if (lastSpecs?.length)
+      payload.previousSources = [
+        ...new Set(lastSpecs.map((s: Spec) => s.sheet)),
+      ];
+    if (lastSpecs?.length) {
+      payload.lastComparison = lastSpecs;
+      payload.currentQuestion = question;
+      if (JSON.stringify(payload).length > 14000) {
+        delete payload.lastComparison;
+        delete payload.currentQuestion;
+      }
+    }
+    if (JSON.stringify(payload).length > 14000) delete payload.previousSources;
     if (feedback) {
       payload.correction = feedback.slice(0, 350);
       while (
@@ -1654,7 +1864,10 @@ export async function analyzeQuestion(
         !plan.where &&
         !plan.spec?.where &&
         !plan.spec?.filter &&
-        payload.exactMatches?.length
+        payload.exactMatches?.some(
+          (hit: { sheet?: string }) =>
+            !d.sheets || hit.sheet === plan.spec?.sheet,
+        )
       )
         throw Error(
           "问题包含与数据匹配的值，但未指定筛选条件。请用 where 明确条件。",
@@ -1699,8 +1912,11 @@ export async function analyzeQuestion(
     a.verified = true;
     if (plan.kind === "overview") return { plan, a };
     const { stats, facts } = reviewFacts(a);
+    if (["unionDistinct", "difference", "intersection"].includes(plan.kind))
+      return { a, plan };
     const reviewContext = JSON.stringify({
       kind: plan.kind,
+      lastComparison: lastSpecs,
       scope: plan.scope,
       field: plan.spec?.field,
       fields: plan.spec?.fields,
