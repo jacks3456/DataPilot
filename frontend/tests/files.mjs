@@ -714,3 +714,49 @@ test("comparison resolves unique case variants per sheet and rejects ambiguous v
   plan.specs[1].where.all[0].value = "Ab";
   await assert.rejects(runPlan(d, [], plan), /大小写/);
 });
+test("explicit target and named shared group recover a missing link in a follow-up", async () => {
+  const { analyzeQuestion } = await import("../app/files.ts");
+  const w = workbook("test", [
+    {
+      sheet: "来源",
+      data: [
+        ["分类", "编号"],
+        ["蓝", "甲"],
+        ["绿", "乙"],
+      ],
+    },
+    {
+      sheet: "明细",
+      data: [
+        ["编号", "数量"],
+        ["甲", 1],
+        ["甲", 4],
+        ["乙", 8],
+      ],
+    },
+  ]);
+  const a = await runPlan(w, [], {
+    kind: "lookup",
+    spec: { sheet: "来源", fields: ["编号"], filter: ["分类", "蓝"] },
+  });
+  const ask = async (task) =>
+    task === "query"
+      ? {
+          kind: "query",
+          scope: "previous",
+          spec: { group: "编号", metric: "数量", op: "总和" },
+        }
+      : { kind: "review" };
+  const b = await analyzeQuestion(
+    w,
+    remember(a),
+    "这些编号在明细里分别合计多少数量",
+    ask,
+    () => {},
+  );
+  assert.deepEqual(b.a.rows, [{ label: "甲", value: 5 }]);
+  assert.equal(b.a.selection.sheet, "明细");
+  await assert.rejects(
+    analyzeQuestion(w, remember(a), "这些在明细里合计多少数量", ask, () => {}),
+  );
+});

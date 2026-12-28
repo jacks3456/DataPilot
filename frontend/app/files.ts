@@ -1844,7 +1844,48 @@ export async function analyzeQuestion(
       if (JSON.stringify(payload).length > 14000)
         throw Error("修正计划所需的上下文过长，请简化问题。");
     }
-    const plan = unwrapModel(await ask("query", JSON.stringify(payload)));
+    let plan = unwrapModel(await ask("query", JSON.stringify(payload)));
+    if (
+      plan?.kind === "query" &&
+      plan.scope === "previous" &&
+      d.sheets &&
+      plan.spec
+    ) {
+      const prior = history
+        .filter((t) => t.ai && t.a?.status === "ok")
+        .at(-1)?.a;
+      const selection = selectionFor(d, prior);
+      const named = d.sheets.filter((s) => question.includes(s.name));
+      const target = named.length === 1 ? named[0] : undefined;
+      const source = d.sheets.find((s) => s.name === selection?.sheet);
+      const key = plan.spec.group;
+      if (
+        source &&
+        target &&
+        source !== target &&
+        (!plan.spec.sheet || plan.spec.sheet === target.name) &&
+        (!plan.sheet || plan.sheet === target.name) &&
+        selection?.kind === "lookup" &&
+        prior
+      ) {
+        const fields = (prior.params as { fields?: string[] }).fields;
+        if (
+          key &&
+          question.includes(key) &&
+          source.keys.includes(key) &&
+          target.keys.includes(key) &&
+          Array.isArray(fields) &&
+          (!fields.length || fields.includes(key)) &&
+          target.keys.includes(plan.spec.metric ?? "")
+        ) {
+          plan = {
+            ...plan,
+            spec: { ...plan.spec, sheet: target.name },
+            link: plan.link ?? { from: key, to: key },
+          };
+        }
+      }
+    }
     if (plan?.kind === "clarify" || plan?.kind === "report") return { plan };
     let a: Answer;
     let transportError = false;
