@@ -57,16 +57,32 @@ export function valid(p) {
     );
   return !p.analysis || p.analysis === "query";
 }
-export function reserve(db, now) {
+export function initLimits(db) {
+  db.exec("CREATE TABLE IF NOT EXISTS questions(day TEXT,client TEXT,n INTEGER,PRIMARY KEY(day,client))");
+  db.exec("CREATE TABLE IF NOT EXISTS turns(token TEXT PRIMARY KEY,client TEXT,q TEXT,expires INTEGER,calls INTEGER,plans INTEGER)");
+}
+
+// Called synchronously inside a Durable Object transaction. Keep the existing global counter.
+export function reserve(db, now, client, q, task, token) {
   const day = iso(now + 8 * 3600000);
-  return (
-    [
-      ...db.exec(
-        "INSERT INTO quota(day,n) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET n=n+1 WHERE n<50 RETURNING n",
-        day,
-      ),
-    ].length === 1
-  );
+  const first = (sql,...args) => [...db.exec(sql,...args)][0];
+  db.exec("DELETE FROM questions WHERE day < ?",day);
+  db.exec("DELETE FROM turns WHERE expires <= ?",now);
+  if (first("SELECT n FROM quota WHERE day=?",day)?.n >= 2000) return {error:"global"};
+  if (token) {
+    if (!["query","scope","select","review"].includes(task) ||
+        !first("UPDATE turns SET calls=calls+1,plans=plans+? WHERE token=? AND client=? AND q=? AND calls<8 AND plans+?<=2 RETURNING calls",
+          Number(task==="query"),token,client,q,Number(task==="query"))) return {error:"turn"};
+  } else {
+    if (!first("INSERT INTO questions VALUES(?,?,1) ON CONFLICT(day,client) DO UPDATE SET n=n+1 WHERE n<100 RETURNING n",day,client))
+      return {error:"ip"};
+    if (task==="query") {
+      token=crypto.randomUUID();
+      db.exec("INSERT INTO turns VALUES(?,?,?,?,1,1)",token,client,q,now+600000);
+    }
+  }
+  db.exec("INSERT INTO quota(day,n) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET n=n+1",day);
+  return {token};
 }
 export function execute(db, plan) {
   if (!valid(plan)) throw Error("invalid plan");

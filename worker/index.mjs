@@ -1,12 +1,13 @@
 import assets from "./assets.mjs";
 import { DurableObject } from "cloudflare:workers";
-import { valid, reserve, execute, readChat } from "./query.mjs";
+import { valid, initLimits, reserve, execute, readChat } from "./query.mjs";
 import { prompt, chatPrompt, filePrompt, fileSelectPrompt, fileScopePrompt, fileReviewPrompt, snapshot } from "./generated.mjs";
 
 const headers = {
   "access-control-allow-origin": "https://jacks3456.github.io",
   "access-control-allow-methods": "POST, OPTIONS",
   "access-control-allow-headers": "content-type",
+  "access-control-expose-headers": "x-analysis-turn",
   "cache-control": "no-store",
 };
 const reply = (body, status = 200) => Response.json(body, { status, headers });
@@ -14,6 +15,7 @@ export class Planner extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.db = ctx.storage.sql;
+    initLimits(this.db);
     this.db.exec(
       "CREATE TABLE IF NOT EXISTS quota(day TEXT PRIMARY KEY,n INTEGER NOT NULL)",
     );
@@ -37,7 +39,7 @@ export class Planner extends DurableObject {
       });
       return reply({ ready: total.rows[0].net_sales === 1727055078 });
     }
-    const { question, previous, pending, context, file_task } =
+    const { question, previous, pending, context, file_task, turn } =
       await req.json();
     const file = new URL(req.url).pathname === "/api/file-plan";
     if (
@@ -58,22 +60,22 @@ export class Planner extends DurableObject {
       return reply({ detail: "输入无效" }, 400);
     if (!this.env.DEEPSEEK_API_KEY)
       return reply({ detail: "模型尚未配置" }, 503);
-    // Synchronous persistent reservation before any upstream request. Failures consume a slot.
-    if (!reserve(this.db, Date.now()))
-      return reply(
-        { detail: "今天的 50 次公共额度已用完，仍可查看四个示例。" },
-        429,
-      );
-    if (file)
-      return this.answer(
-        question,
-        undefined,
-        undefined,
-        undefined,
-        context,
-        undefined,
-        file_task,
-      );
+    const ip = req.headers.get("cf-connecting-ip");
+    if (!ip || (turn != null && (!file || typeof turn !== "string" || turn.length !== 36)))
+      return reply({detail:"请求来源或分析标识无效"},400);
+    const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value)))).join(".");
+    const [client,q] = await Promise.all([digest(ip),digest(question)]);
+    const slot = this.ctx.storage.transactionSync(() =>
+      reserve(this.db,Date.now(),client,q,file ? file_task : undefined,turn));
+    if (slot.error === "turn") return reply({detail:"本次分析已过期或达到调用上限，请重新提问。"},409);
+    if (slot.error) return reply({detail:(slot.error==="ip" ?
+      "当前 IP 今日已用完 100 次提问额度" : "全站今日已用完 2,000 次模型调用额度") +
+      "，北京时间零点重置。仍可查看四个离线示例。"},429);
+    if (file) {
+      const response = await this.answer(question,undefined,undefined,undefined,context,undefined,file_task);
+      if(response.ok && slot.token) response.headers.set("x-analysis-turn",slot.token);
+      return response;
+    }
     if (req.headers.get("accept")?.includes("application/x-ndjson")) {
       const encoder = new TextEncoder();
       const stream = new ReadableStream({

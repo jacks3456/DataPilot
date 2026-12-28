@@ -359,6 +359,7 @@ export default function Page() {
               ? "正在识别字段含义和分析方向…"
               : "正在理解追问并生成计算计划…",
           );
+          let turn: string | undefined;
           const requestPlan = async (
             file_task: "profile" | "query" | "select" | "scope" | "review",
             context: string,
@@ -370,6 +371,7 @@ export default function Page() {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   file_task,
+                  turn,
                   question: q,
                   context,
                 }),
@@ -379,6 +381,7 @@ export default function Page() {
                 ]),
               },
             );
+            turn = response.headers.get("x-analysis-turn") || turn;
             const data = await response.json();
             if (!response.ok)
               throw Error(
@@ -896,9 +899,12 @@ export default function Page() {
             )}
             <div className="notice">
               {chat?.file
-                ? "DeepSeek 接收问题、字段统计、近期计划和汇总值。文本判断会发送相关列的去重文本。分析可能多次调用，请勿提交敏感数据。"
+                ? "DeepSeek 接收问题、字段统计、近期计划和汇总值。文本判断会发送相关列的去重文本。请勿提交敏感数据。" +
+                  (pages
+                    ? " 每 IP 每日 100 问，自动纠错和解读不另计提问次数。"
+                    : "")
                 : pages
-                  ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
+                  ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 每 IP 每日 100 问 · 全站每日 2,000 次模型调用"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}
             </div>
           </div>

@@ -1,19 +1,42 @@
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execute, valid, reserve } from "./query.mjs";
+import { execute, valid, initLimits, reserve } from "./query.mjs";
 
 function db() {
   const conn = new DatabaseSync(":memory:");
   return { exec: (sql, ...params) => conn.prepare(sql).all(...params) };
 }
-test("daily budget stops at 50 and rolls at Shanghai midnight", () => {
-  const sql = db();
+function setup(){
+  const sql=db();
   sql.exec("create table quota(day text primary key,n integer)");
-  const now = Date.parse("2025-04-01T15:59:59Z");
-  for (let i = 0; i < 50; i++) assert.equal(reserve(sql, now), true);
-  assert.equal(reserve(sql, now), false);
-  assert.equal(reserve(sql, now + 1000), true);
+  initLimits(sql);
+  return sql;
+}
+const now = Date.parse("2025-04-01T15:59:59Z");
+test("global budget preserves prior usage and resets at Shanghai midnight",()=>{
+  const sql=setup();
+  sql.exec("insert into quota values ('2025-04-01',50)");
+  for(let i=0;i<1950;i++) assert.ok(!reserve(sql,now,String(Math.floor(i/100)),"q").error);
+  assert.equal(reserve(sql,now,"new","q").error,"global");
+  assert.ok(!reserve(sql,now+1000,"0","q").error);
+});
+test("100 questions per IP, bounded follow-on tasks still count globally",()=>{
+  const sql=setup();
+  for(let i=0;i<99;i++) assert.ok(!reserve(sql,now,"a","q").error);
+  const {token}=reserve(sql,now,"a","q","query");
+  assert.ok(token);
+  assert.equal(reserve(sql,now,"a","q").error,"ip");
+  assert.equal(reserve(sql,now,"b","q","review",token).error,"turn");
+  assert.equal(reserve(sql,now,"a","other","review",token).error,"turn");
+  assert.ok(!reserve(sql,now,"a","q","query",token).error);
+  assert.equal(reserve(sql,now,"a","q","query",token).error,"turn");
+  for(let i=0;i<6;i++) assert.ok(!reserve(sql,now,"a","q","review",token).error);
+  assert.equal(reserve(sql,now,"a","q","review",token).error,"turn");
+  assert.equal(sql.exec("select n from quota")[0].n,107);
+  const next=reserve(sql,now,"b","q","query");
+  assert.ok(next.token);
+  assert.equal(reserve(sql,now+600000,"b","q","review",next.token).error,"turn");
 });
 const plan = {
   start: "2025-06-01",
