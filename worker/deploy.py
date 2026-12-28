@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import httpx
-from backend.app.main import PROMPT, CHAT_PROMPT, FILE_PROMPT, FILE_SELECT_PROMPT, FILE_SCOPE_PROMPT
+from backend.app.main import PROMPT, CHAT_PROMPT, FILE_PROMPT, FILE_SELECT_PROMPT, FILE_SCOPE_PROMPT, FILE_REVIEW_PROMPT
 
 root = Path(__file__).parent
 account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
@@ -60,6 +60,7 @@ with httpx.Client(headers=headers, timeout=45) as client:
     modules["generated.mjs"] = (
         "export const prompt="
         + json.dumps(PROMPT)
+        + ";export const fileReviewPrompt=" + json.dumps(FILE_REVIEW_PROMPT)
         + ";export const fileScopePrompt=" + json.dumps(FILE_SCOPE_PROMPT)
         + ";export const fileSelectPrompt=" + json.dumps(FILE_SELECT_PROMPT)
         + ";export const filePrompt=" + json.dumps(FILE_PROMPT)

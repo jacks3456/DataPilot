@@ -477,9 +477,10 @@ export function fileContext(d: Dataset, history: Exchange[], question = "") {
     : { rowCount: d.rows.length, columns: analyze(d, "概览").rows };
   const recent = history
     .filter((t) => t.ai && t.a)
-    .slice(-5)
+    .slice(-8)
     .map((t) => ({
       question: t.q,
+      where: t.a?.where,
       selection: t.a?.selection
         ? {
             sheet: t.a.selection.sheet,
@@ -1025,6 +1026,7 @@ export function unwrapModel<
     const { kind, ...fields } = nested;
     return {
       ...value,
+      ...("spec" in fields ? fields : {}),
       kind,
       spec: "spec" in fields ? fields.spec : fields,
     } as T;
@@ -1032,12 +1034,90 @@ export function unwrapModel<
   return value;
 }
 
-type ModelPlan = {
+export type Condition =
+  | { all: Condition[] }
+  | { any: Condition[] }
+  | { not: Condition }
+  | { field: string; op: string; value?: string | number };
+
+// Compile once per plan. Never execute model-supplied code or regular expressions.
+export function compileCondition(d: Dataset, root: Condition) {
+  let nodes = 0;
+  function build(c: Condition, depth: number): (r: string[]) => boolean {
+    if (!c || typeof c !== "object" || ++nodes > 32 || depth > 5)
+      throw Error("条件无效或嵌套过深。");
+    if ("all" in c || "any" in c) {
+      const list = "all" in c ? c.all : c.any;
+      if (Object.keys(c).length !== 1 || !Array.isArray(list) || !list.length)
+        throw Error("条件组只能包含一个非空的 all 或 any。");
+      const tests = list.map((x) => build(x, depth + 1));
+      return "all" in c
+        ? (r) => tests.every((t) => t(r))
+        : (r) => tests.some((t) => t(r));
+    }
+    if ("not" in c) {
+      if (Object.keys(c).length !== 1) throw Error("排除条件格式不正确。");
+      const inner = build(c.not, depth + 1);
+      return (r) => !inner(r);
+    }
+    const { field, op, value } = c;
+    const i = d.keys.indexOf(field);
+    if (
+      i < 0 ||
+      Object.keys(c).some((k) => !["field", "op", "value"].includes(k))
+    )
+      throw Error("筛选列不存在或条件格式不正确。");
+    if (op === "empty") return (r) => !r[i];
+    if (op === "filled") return (r) => !!r[i];
+    if (
+      (typeof value !== "string" && typeof value !== "number") ||
+      !String(value).trim()
+    )
+      throw Error("缺少条件值。");
+    const v = String(value).trim();
+    if (op === "contains") return (r) => r[i].includes(v);
+    if (!["eq", "ne", "lt", "lte", "gt", "gte"].includes(op))
+      throw Error("不支持该筛选操作。");
+    const ordered = !["eq", "ne"].includes(op);
+    const date = d.dates.includes(field);
+    const num = d.numeric.includes(field);
+    if (ordered && !date && !num) throw Error("大小比较需要日期或数值字段。");
+    const scalar = (x: string) =>
+      date ? Date.parse(x.replaceAll("/", "-")) : numeric(x);
+    if (!ordered && (!num || typeof value === "string"))
+      return (r) => (op === "eq" ? r[i] === v : r[i] !== v);
+    const b = scalar(v);
+    if (!Number.isFinite(b)) throw Error("条件值与字段类型不一致。");
+    return (r) => {
+      const a = scalar(r[i]);
+      if (!Number.isFinite(a)) return false;
+      return op === "lt"
+        ? a < b
+        : op === "lte"
+          ? a <= b
+          : op === "gt"
+            ? a > b
+            : op === "gte"
+              ? a >= b
+              : op === "eq"
+                ? a === b
+                : a !== b;
+    };
+  }
+  return build(root, 0);
+}
+
+export type ModelPlan = {
+  where?: Condition;
+  chart?: "pie" | "bar" | "line" | "table";
+  intent?: string;
   kind: string;
   scope?: "previous" | "all";
   specs?: Spec[];
   missing?: boolean;
   spec?: Partial<Spec> & {
+    where?: Condition;
+    chart?: ModelPlan["chart"];
     semantic?: TextPlan;
     field?: string;
     label?: string;
@@ -1089,7 +1169,7 @@ export async function runPlan(
           : plan.aggregate,
     };
   }
-  const recent = history.filter((t) => t.ai && t.a).slice(-5);
+  const recent = history.filter((t) => t.ai && t.a?.status === "ok").slice(-8);
   if (recent.at(-1)?.a?.selection && !plan.scope && plan.kind !== "overview") {
     const result = await resolveScope?.(JSON.stringify(recent.map((t) => t.q)));
     if (result?.scope !== "previous" && result?.scope !== "all")
@@ -1097,26 +1177,35 @@ export async function runPlan(
     plan = { ...plan, scope: result.scope };
   }
   const previous =
-    plan.scope === "previous"
-      ? history.findLast((t) => t.ai && t.a)?.a?.selection
-      : undefined;
+    plan.scope === "previous" ? recent.at(-1)?.a?.selection : undefined;
   if (plan.scope === "previous" && !previous)
     throw Error("上次结果没有可复用的明细范围，请说明筛选条件。");
+  const where = plan.where ?? plan.spec?.where;
+  if (plan.where && plan.spec?.where)
+    throw Error("请将多个筛选合并为一个条件组。");
+  if (where && ["overview", "unionDistinct"].includes(plan.kind))
+    throw Error("当前操作不支持附加条件。");
+  if (plan.specs?.some((x) => x && "where" in x))
+    throw Error("对比的公共筛选请写在最外层 where。");
   if (plan.kind === "overview")
     return analyze(d, plan.missing ? "缺失值" : "概览");
   if (plan.kind === "unionDistinct" && !previous)
     return unionDistinct(d, plan.specs!);
-  if (plan.kind === "compare" && !previous)
+  if (plan.kind === "compare" && !previous && !where)
     return compareSheets(d, plan.specs!);
   const p = plan.spec ?? {};
   if (plan.kind === "query" && !p.op && Array.isArray(p.fields))
     plan = { ...plan, kind: "lookup" };
-  const sheet = p.sheet || previous?.sheet;
+  const sheet = p.sheet || previous?.sheet || plan.specs?.[0]?.sheet;
   if (!d.sheets && sheet && sheet !== d.name) throw Error("未找到指定工作表。");
   const source = d.sheets ? d.sheets.find((s) => s.name === sheet) : d;
   if (!source || (previous && previous.sheet !== sheet))
     throw Error("请确认查询与上次筛选使用同一工作表。");
   let ids = previous ? previous.indices.slice() : source.rows.map((_, i) => i);
+  if (where) {
+    const test = compileCondition(source, where);
+    ids = ids.filter((i) => test(source.rows[i]));
+  }
   const scoped = (): Dataset => ({
     ...source,
     rows: ids.map((i) => source.rows[i]),
@@ -1129,12 +1218,14 @@ export async function runPlan(
       !source.keys.includes(filter[0]) ||
       typeof filter[1] !== "string"
     )
-      throw Error("筛选字段或取值无效。");
+      throw Error(
+        "filter 仅支持 [真实列名,单个精确字符串]，其他条件请完全省略 filter 并使用顶层 where。",
+      );
   }
   let a: Answer;
   if (
     plan.kind === "compare" &&
-    previous &&
+    (previous || where) &&
     plan.specs?.every((x) => !x.sheet || x.sheet === sheet)
   ) {
     a = compareSheets(
@@ -1223,7 +1314,13 @@ export async function runPlan(
     }
   } else throw Error("模型未返回可执行的分析计划，请重新提问。");
   if (a.file?.spec && sheet) a.file.spec.sheet = sheet;
-  if (previous || filter || plan.kind === "semantic" || (p.group && p.limit)) {
+  if (
+    previous ||
+    filter ||
+    where ||
+    plan.kind === "semantic" ||
+    (p.group && p.limit)
+  ) {
     a.selection = {
       sheet,
       indices: ids,
@@ -1231,10 +1328,300 @@ export async function runPlan(
       field: p.field ?? filter?.[0] ?? (p.group || previous?.field),
     };
   }
+  if (where) {
+    a.where = where;
+    a.sql = "条件 " + JSON.stringify(where) + "\n" + a.sql;
+  }
   const prefix =
     (sheet ? sheet + " · " : "") +
-    (previous ? "沿用上轮 " + previous.indices.length + " 条记录 · " : "");
+    (previous ? "沿用上轮 " + previous.indices.length + " 条记录 · " : "") +
+    (where ? "筛选后 " + ids.length + " 行 · " : "");
   if (a.file && prefix) a.file.period = prefix + a.file.period;
   a.sql = prefix + a.sql;
   return a;
+}
+
+type FileTask = "query" | "select" | "scope" | "review";
+export type PlanResponse = ModelPlan & {
+  message?: string;
+  suggestions?: string[];
+  insight?: string;
+  groups?: Parameters<typeof selectText>[2];
+  levels?: { id: number; rank: number; reason: string }[];
+  direction?: "min" | "max";
+};
+type Ask = (task: FileTask, context: string) => Promise<PlanResponse>;
+
+export function validateResult(d: Dataset, a: Answer) {
+  if (
+    !a.file ||
+    !a.columns.length ||
+    a.rows.length > 500 ||
+    a.rows.some((row) =>
+      a.columns.some(
+        (key) =>
+          !Object.hasOwn(row, key) ||
+          (typeof row[key] === "number" && !Number.isFinite(row[key])),
+      ),
+    )
+  )
+    throw Error("结果字段缺失或数值异常。");
+  if (a.selection) {
+    const source = d.sheets
+      ? d.sheets.find((s) => s.name === a.selection!.sheet)
+      : d;
+    if (
+      !source ||
+      new Set(a.selection.indices).size !== a.selection.indices.length ||
+      a.selection.indices.some(
+        (i) => !Number.isInteger(i) || i < 0 || i >= source.rows.length,
+      )
+    )
+      throw Error("结果超出数据范围。");
+  }
+  const spec = a.file.spec;
+  if (spec) {
+    if (!a.rows.length || a.rows.some((r) => typeof r.value !== "number"))
+      throw Error("汇总结果不完整。");
+    if (
+      spec.order &&
+      a.rows.some(
+        (r, i) =>
+          i > 0 &&
+          (spec.order === "desc"
+            ? Number(r.value) > Number(a.rows[i - 1].value)
+            : Number(r.value) < Number(a.rows[i - 1].value)),
+      )
+    )
+      throw Error("结果排序与计划不符。");
+    if (
+      !spec.group &&
+      a.selection &&
+      spec.op === "行数" &&
+      a.rows[0].value !== a.selection.indices.length
+    )
+      throw Error("记录数与筛选范围不符。");
+  }
+}
+
+// Review uses opaque group references and computed aggregates only, never raw rows.
+export function reviewFacts(a: Answer) {
+  const spec = a.file?.spec;
+  const grouped = !!spec?.group && a.file?.mode !== "number";
+  const values = spec ? a.rows.map((r) => Number(r.value)) : [];
+  const facts: Record<string, string> = {};
+  const stats: Record<string, number> = {};
+  const add = (key: string, value: number) => {
+    stats[key] = value;
+    facts[key] = value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+  };
+  if (a.selection) add("matched", a.selection.indices.length);
+  if (values.length === 1 && !grouped) add("value", values[0]);
+  if (grouped && values.length && !a.truncated) {
+    add("groups", values.length);
+    for (const key of ["max", "min"] as const) {
+      const v = Math[key](...values);
+      add(key, v);
+      const labels = a.rows
+        .filter((r) => r.value === v)
+        .map((r) => String(r.label));
+      facts[key + "Group"] =
+        labels.slice(0, 5).join("、") + (labels.length > 5 ? "等" : "");
+      add(key + "Ties", labels.length);
+    }
+    if (a.file?.mode === "line") {
+      add("first", values[0]);
+      add("last", values.at(-1)!);
+    }
+  }
+  if (
+    a.file?.specs &&
+    !a.truncated &&
+    a.rows.length <= 10 &&
+    a.file.specs.every((s) => !s.group)
+  ) {
+    a.rows.forEach((r, i) => add("value" + i, Number(r.value)));
+  }
+  return { facts, stats };
+}
+
+export function chooseChart(a: Answer, chart?: ModelPlan["chart"]) {
+  const f = a.file,
+    s = f?.spec;
+  if (!f || !s?.group || f.mode === "number" || a.truncated || !a.rows.length)
+    return;
+  if (chart === "table" || (chart !== "pie" && a.rows.length > 100)) {
+    f.mode = "table";
+    return;
+  }
+  if (
+    chart === "pie" &&
+    ["行数", "非空数", "总和"].includes(s.op) &&
+    !s.limit &&
+    a.rows.every((r) => Number(r.value) >= 0) &&
+    a.rows.some((r) => Number(r.value) > 0)
+  ) {
+    f.mode = a.rows.length >= 2 && a.rows.length <= 8 ? "pie" : "table";
+    const total = a.rows.reduce((n, r) => n + Number(r.value), 0);
+    if (!Number.isFinite(total)) throw Error("分组总量超出范围。");
+    a.rows.forEach((r) => {
+      r.share = ((100 * Number(r.value)) / total).toFixed(2) + "%";
+    });
+    a.columns.push("share");
+    f.headers.push("占比");
+    a.sql += "\n占比 = 各组数值 ÷ 全部分组之和。";
+  } else if (chart === "bar") f.mode = "bar";
+}
+
+export function applyReview(a: Answer, review: PlanResponse, q: string) {
+  const { facts } = reviewFacts(a);
+  const text = review.insight;
+  // Reject ungrounded numbers, unknown placeholders and code in model prose.
+  if (
+    typeof text === "string" &&
+    text.length <= 240 &&
+    text.trim() &&
+    !/[{}<>\d]/.test(text.replace(/\{[a-zA-Z]+\d*\}/g, "")) &&
+    [...text.matchAll(/\{(\w+)\}/g)].every((m) => Object.hasOwn(facts, m[1]))
+  ) {
+    a.insight = text.replace(/\{(\w+)\}/g, (_, key) => facts[key]);
+  }
+  if (Array.isArray(review.suggestions))
+    a.suggestions = [
+      ...new Set(
+        review.suggestions.filter(
+          (s) => typeof s === "string" && s.trim() && s !== q && s.length <= 80,
+        ),
+      ),
+    ].slice(0, 3);
+}
+
+export async function analyzeQuestion(
+  d: Dataset,
+  history: Exchange[],
+  question: string,
+  ask: Ask,
+  stage: (s: string) => void,
+) {
+  const schema = fileContext(d, history, question);
+  let feedback = "";
+  for (let pass = 0; pass < 2; pass++) {
+    stage(pass ? "正在修正分析计划…" : "正在理解问题和筛选范围…");
+    const payload = JSON.parse(schema);
+    if (feedback) {
+      payload.correction = feedback.slice(0, 350);
+      while (
+        JSON.stringify(payload).length > 14000 &&
+        payload.history.length > 1
+      )
+        payload.history.shift();
+      if (JSON.stringify(payload).length > 14000)
+        throw Error("修正计划所需的上下文过长，请简化问题。");
+    }
+    const plan = unwrapModel(await ask("query", JSON.stringify(payload)));
+    if (plan?.kind === "clarify" || plan?.kind === "report") return { plan };
+    let a: Answer;
+    let transportError = false;
+    const call = async (task: FileTask, ctx: string) => {
+      try {
+        return await ask(task, ctx);
+      } catch (e) {
+        transportError = true;
+        throw e;
+      }
+    };
+    try {
+      stage("正在本机筛选并计算…");
+      if (
+        ["query", "lookup"].includes(plan.kind) &&
+        plan.scope !== "previous" &&
+        !plan.where &&
+        !plan.spec?.where &&
+        !plan.spec?.filter &&
+        payload.exactMatches?.length
+      )
+        throw Error(
+          "问题包含与数据匹配的值，但未指定筛选条件。请用 where 明确条件。",
+        );
+      a = await runPlan(
+        d,
+        history,
+        plan,
+        (ctx) => {
+          stage("正在判断候选文本…");
+          return call("select", ctx);
+        },
+        (ctx) => {
+          stage("正在核对追问范围…");
+          return call("scope", ctx);
+        },
+      );
+      stage("正在检查计算结果…");
+      validateResult(d, a);
+      chooseChart(a, plan.chart ?? plan.spec?.chart);
+    } catch (e) {
+      if (
+        pass ||
+        transportError ||
+        !(e instanceof Error) ||
+        e.name === "AbortError" ||
+        /范围，请说明|无法确定查询范围|没有符合|没有匹配|超过单次/.test(
+          e.message,
+        )
+      )
+        throw e;
+      feedback = JSON.stringify({
+        error: e.message,
+        kind: plan?.kind,
+        scope: plan?.scope,
+        op: plan?.spec?.op,
+        metric: plan?.spec?.metric,
+      });
+      continue;
+    }
+    a.retries = pass;
+    a.verified = true;
+    if (plan.kind === "overview") return { plan, a };
+    const { stats, facts } = reviewFacts(a);
+    const reviewContext = JSON.stringify({
+      kind: plan.kind,
+      scope: plan.scope,
+      field: plan.spec?.field,
+      fields: plan.spec?.fields,
+      metrics: a.file?.specs ?? (a.file?.spec ? [a.file.spec] : []),
+      where: a.where,
+      columns: (
+        d.sheets?.find((s) => s.name === plan.spec?.sheet) ?? d
+      ).keys.slice(0, 35),
+      stats,
+      placeholders: Object.keys(facts),
+      truncated: a.truncated,
+    });
+    if (reviewContext.length <= 14000) {
+      stage("正在解读统计结果并生成追问…");
+      let review: PlanResponse | undefined;
+      try {
+        review = unwrapModel(await ask("review", reviewContext));
+      } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") throw e;
+      }
+      if (
+        review?.kind === "repair" &&
+        typeof review.message === "string" &&
+        review.message.trim()
+      ) {
+        if (pass)
+          throw Error("无法核实统计口径：" + review.message.slice(0, 160));
+        feedback = review.message;
+        continue;
+      }
+      if (review?.kind === "review") applyReview(a, review, question);
+    }
+    if (!a.suggestions?.length)
+      a.suggestions = prompts(d)
+        .filter((s) => s !== question)
+        .slice(0, 3);
+    return { plan, a };
+  }
+  throw Error("未能生成有效的分析计划。");
 }

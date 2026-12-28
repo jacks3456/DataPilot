@@ -1,6 +1,9 @@
-import type { Spec } from "./files";
+import type { Spec, Condition } from "./files";
 export type Row = Record<string, string | number | null>;
 export type Answer = {
+  where?: Condition;
+  insight?: string;
+  verified?: boolean;
   selection?: {
     sheet?: string;
     indices: number[];
@@ -12,7 +15,7 @@ export type Answer = {
     specs?: Spec[];
     title: string;
     period: string;
-    mode: "table" | "number" | "bar" | "line";
+    mode: "table" | "number" | "bar" | "line" | "pie";
     headers: string[];
   };
   session_id: string;

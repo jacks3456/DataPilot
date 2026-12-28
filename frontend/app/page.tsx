@@ -33,7 +33,7 @@ import {
   recoverHeaders,
   loadFile,
   prompts,
-  runPlan,
+  analyzeQuestion,
   unwrapModel,
   fileContext,
   fileReport,
@@ -117,7 +117,10 @@ function Result({ a }: { a: Answer }) {
   ).slice(table ? 1 : 0);
   return (
     <>
-      {mode !== "number" && <p className="summary">{summary}</p>}
+      {a.insight && <p className="summary insight">{a.insight}</p>}
+      {mode !== "number" && (!a.insight || table) && (
+        <p className="summary">{summary}</p>
+      )}
       <section className="card">
         <div className="cardtop">
           <h2>{title}</h2>
@@ -147,7 +150,11 @@ function Result({ a }: { a: Answer }) {
           <CalendarDays />
           {period}
           <span />
-          {a.file ? "本机计算" : "单位：" + (a.unit === "分" ? "元" : "笔")}
+          {a.file
+            ? a.verified
+              ? "本机计算 · 已校验结果格式"
+              : "本机计算"
+            : "单位：" + (a.unit === "分" ? "元" : "笔")}
           {delta && " / %"}
         </div>
         {view === "sql" ? (
@@ -353,7 +360,7 @@ export default function Page() {
               : "正在理解追问并生成计算计划…",
           );
           const requestPlan = async (
-            file_task: "profile" | "query" | "select" | "scope",
+            file_task: "profile" | "query" | "select" | "scope" | "review",
             context: string,
           ) => {
             const response = await fetch(
@@ -381,25 +388,14 @@ export default function Page() {
               );
             return unwrapModel(data);
           };
-          const data = await requestPlan(
-            profile ? "profile" : "query",
-            fileContext(d, prev, q),
-          );
+          const { plan: data, a } = profile
+            ? {
+                plan: await requestPlan("profile", fileContext(d, prev, q)),
+                a: undefined,
+              }
+            : await analyzeQuestion(d, prev, q, requestPlan, stage);
           if (data?.kind === "report") report();
-          else if (!profile && data?.kind !== "clarify") {
-            const a = await runPlan(
-              d,
-              prev,
-              data,
-              async (context) => {
-                stage("正在比较文本并核对匹配记录…");
-                return requestPlan("select", context);
-              },
-              async (context) => {
-                stage("正在核对本轮查询范围…");
-                return requestPlan("scope", context);
-              },
-            );
+          else if (a) {
             update({ q, ai: true, a });
           } else if (
             (data?.kind === "clarify" ||
@@ -900,7 +896,7 @@ export default function Page() {
             )}
             <div className="notice">
               {chat?.file
-                ? "DeepSeek 接收问题、字段统计和近期计划。文本分析会自动发送相关列的去重文本。文本判断和范围核对可能额外调用模型。请勿提交敏感数据。"
+                ? "DeepSeek 接收问题、字段统计、近期计划和汇总值。文本判断会发送相关列的去重文本。分析可能多次调用，请勿提交敏感数据。"
                 : pages
                   ? "最近对话会发送给 DeepSeek · 电商数据为模拟数据 · 全站每日 50 次"
                   : "最近对话会发送给 DeepSeek · 请勿输入隐私信息"}
