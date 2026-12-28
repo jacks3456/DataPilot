@@ -111,8 +111,9 @@ def test_file_plan_api(monkeypatch):
     def fake(url, **kwargs):
         messages = kwargs["json"]["messages"]
         task = json.loads(messages[1]["content"])["task"]
-        assert task in ("plan", "select")
-        assert messages[0]["content"] == (main.FILE_SELECT_PROMPT if task == "select" else main.FILE_PROMPT)
+        assert task in ("plan", "select", "scope")
+        assert messages[0]["content"] == {"scope": main.FILE_SCOPE_PROMPT, "select": main.FILE_SELECT_PROMPT}.get(task, main.FILE_PROMPT)
+        assert "json" in messages[0]["content"].lower()
         return httpx.Response(200, request=httpx.Request("POST",url),
             json={"choices":[{"message":{"content":'{"kind":"clarify","message":"哪一列？"}'}}]})
     monkeypatch.setenv("DEEPSEEK_API_KEY","fake")
@@ -120,5 +121,6 @@ def test_file_plan_api(monkeypatch):
     with TestClient(main.app) as client:
         body = {"file_task":"query","context":"{}","question":"哪个最高"}
         assert client.post("/api/file-plan",json=body).json()["kind"] == "clarify"
+        assert client.post("/api/file-plan",json={**body,"file_task":"scope"}).json()["kind"] == "clarify"
         assert client.post("/api/file-plan",json={**body,"file_task":"select"}).json()["kind"] == "clarify"
         assert client.post("/api/file-plan",json={**body,"file_task":"run"}).status_code == 422
