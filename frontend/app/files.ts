@@ -487,6 +487,39 @@ export function fileContext(d: Dataset, history: Exchange[], question = "") {
           hits.set(JSON.stringify(hit), hit);
         });
     }
+  // Match fragments of the question locally. Never include surrounding cell text.
+  const hints: { sheet?: string; field: string; term: string }[] = [];
+  if (question && question.length <= 120) {
+    const words = question.match(/[\p{L}\p{N}]+/gu) ?? [];
+    const terms = new Set<string>();
+    for (const word of words)
+      for (let i = 0; i < word.length; i++)
+        for (let n = Math.min(8, word.length - i); n >= 2; n--)
+          terms.add(word.slice(i, i + n));
+    if (terms.size) {
+      const pattern = new RegExp(
+        [...terms].sort((a, b) => b.length - a.length).join("|"),
+        "gu",
+      );
+      for (const s of d.sheets ?? [d]) {
+        const best = s.keys.map(() => "");
+        for (const row of s.rows)
+          row.forEach((v, i) => {
+            if (v.length < 2 || best[i]?.length === 8) return;
+            for (const m of v.matchAll(pattern))
+              if (m[0].length > best[i].length) best[i] = m[0];
+          });
+        best.forEach((term, i) => {
+          if (term)
+            hints.push({
+              sheet: d.sheets ? s.name : undefined,
+              field: s.keys[i],
+              term,
+            });
+        });
+      }
+    }
+  }
   const exactMatches = [...hits.values()]
     .sort((a, b) => b.value.length - a.value.length)
     .slice(0, 10);
@@ -541,7 +574,17 @@ export function fileContext(d: Dataset, history: Exchange[], question = "") {
   }
   if (encode().length > 14000)
     throw Error("字段描述过长，请减少列数或缩短列名。");
-  return encode();
+  const encoded = encode();
+  if (hints.length) {
+    const enriched = JSON.stringify({
+      ...JSON.parse(encoded),
+      textHints: hints
+        .sort((a, b) => b.term.length - a.term.length)
+        .slice(0, 10),
+    });
+    if (enriched.length <= 14000) return enriched;
+  }
+  return encoded;
 }
 
 export function fileReport(d: Dataset, history: Exchange[]): string {
@@ -1134,6 +1177,7 @@ export function compileCondition(d: Dataset, root: Condition) {
 }
 
 export type ModelPlan = {
+  position?: number;
   where?: Condition;
   chart?: "pie" | "bar" | "line" | "table";
   intent?: string;
@@ -1142,6 +1186,7 @@ export type ModelPlan = {
   specs?: Spec[];
   missing?: boolean;
   spec?: Partial<Spec> & {
+    position?: number;
     where?: Condition;
     chart?: ModelPlan["chart"];
     semantic?: TextPlan;
@@ -1197,7 +1242,16 @@ export async function runPlan(
   }
   const recent = history.filter((t) => t.ai && t.a?.status === "ok").slice(-8);
   const lastSelection = selectionFor(d, recent.at(-1)?.a);
-  if (lastSelection && !plan.scope && plan.kind !== "overview") {
+  const regroup =
+    resolveScope &&
+    plan.scope === "all" &&
+    plan.kind === "query" &&
+    plan.spec?.group &&
+    !plan.where &&
+    !plan.spec.where &&
+    !plan.spec.filter &&
+    (!plan.spec.sheet || plan.spec.sheet === lastSelection?.sheet);
+  if (lastSelection && (!plan.scope || regroup) && plan.kind !== "overview") {
     const result = await resolveScope?.(JSON.stringify(recent.map((t) => t.q)));
     if (result?.scope !== "previous" && result?.scope !== "all")
       throw Error("无法确定查询范围，请说明是沿用上轮筛选还是查询全表。");
@@ -1228,6 +1282,40 @@ export async function runPlan(
   if (!source || (previous && previous.sheet !== sheet))
     throw Error("请确认查询与上次筛选使用同一工作表。");
   let ids = previous ? previous.indices.slice() : source.rows.map((_, i) => i);
+  const position = plan.position ?? p.position;
+  if (position !== undefined) {
+    // A scalar total can sit between the visible list and an ordinal question.
+    // Never cross a changed scope or use source order for ranked groups.
+    let last: Answer | undefined;
+    for (const t of recent.slice().reverse()) {
+      const s = selectionFor(d, t.a);
+      if (
+        !s ||
+        s.sheet !== sheet ||
+        s.indices.length !== ids.length ||
+        s.indices.some((id, i) => id !== ids[i])
+      )
+        break;
+      if (t.a?.file?.mode === "number") continue;
+      if (
+        ["lookup", "semantic"].includes(s.kind) &&
+        !t.a?.file?.spec &&
+        t.a?.file?.title !== "记录详情"
+      )
+        last = t.a;
+      break;
+    }
+    if (
+      !previous ||
+      !last ||
+      !Number.isSafeInteger(position) ||
+      position < 1 ||
+      position > last.rows.length ||
+      position > ids.length
+    )
+      throw Error("请指定上轮明细名单中可见的有效位置。");
+    ids = [ids[position - 1]];
+  }
   if (where) {
     const test = compileCondition(source, where);
     ids = ids.filter((i) => test(source.rows[i]));
@@ -1361,6 +1449,7 @@ export async function runPlan(
   }
   const prefix =
     (sheet ? sheet + " · " : "") +
+    (position ? "上轮第 " + position + " 项 · " : "") +
     (previous ? "沿用上轮 " + previous.indices.length + " 条记录 · " : "") +
     (where ? "筛选后 " + ids.length + " 行 · " : "");
   if (a.file && prefix) a.file.period = prefix + a.file.period;

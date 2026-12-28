@@ -538,3 +538,60 @@ test("unfiltered list retains all matched rows across a semantic follow-up, incl
     /明细范围/,
   );
 });
+test("fragment hints locate descriptions without sending adjacent text", () => {
+  const d = dataset("items", [
+    ["名称", "附注"],
+    ["甲", "需具有蓝色标签，内部编号XYZ"],
+  ]);
+  const context = fileContext(d, [], "哪些有蓝色标签");
+  assert.deepEqual(JSON.parse(context).textHints, [
+    { field: "附注", term: "有蓝色标签" },
+  ]);
+  assert.doesNotMatch(context, /内部编号|XYZ/);
+});
+test("ordinal refers to displayed subset order, not a source ID", async () => {
+  const a = await runPlan(fixture, [], {
+    kind: "lookup",
+    scope: "all",
+    spec: { fields: ["编号"], filter: ["等级", "高"] },
+  });
+  const plan = {
+    kind: "lookup",
+    scope: "previous",
+    position: 2,
+    spec: { fields: ["编号"] },
+  };
+  const b = await runPlan(fixture, remember(a), plan);
+  assert.deepEqual(b.selection.indices, [2]);
+  assert.equal(b.rows[0].c0, "丙");
+  assert.equal((await runPlan(fixture, remember(b), sumPlan)).rows[0].value, 3);
+  await assert.rejects(
+    runPlan(fixture, remember(a), { ...plan, position: 3 }),
+    /位置/,
+  );
+});
+test("regroup confirms scope and scalar totals retain the visible list order", async () => {
+  const a = await runPlan(fixture, [], {
+    kind: "lookup",
+    scope: "all",
+    spec: { fields: ["编号"], filter: ["等级", "高"] },
+  });
+  const history = remember(a);
+  const total = await runPlan(fixture, history, sumPlan);
+  history.push(...remember(total));
+  const b = await runPlan(fixture, history, {
+    kind: "lookup",
+    scope: "previous",
+    position: 2,
+    spec: { fields: ["编号"] },
+  });
+  assert.equal(b.rows[0].c0, "丙");
+  const grouped = await runPlan(
+    fixture,
+    history,
+    { kind: "query", scope: "all", spec: { ...sumPlan.spec, group: "类别" } },
+    undefined,
+    async () => ({ scope: "previous" }),
+  );
+  assert.deepEqual(grouped.selection.indices, [0, 2]);
+});
