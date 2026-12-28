@@ -1,7 +1,7 @@
 import assets from "./assets.mjs";
 import { DurableObject } from "cloudflare:workers";
 import { valid, reserve, execute, readChat } from "./query.mjs";
-import { prompt, chatPrompt, filePrompt, snapshot } from "./generated.mjs";
+import { prompt, chatPrompt, filePrompt, fileSelectPrompt, snapshot } from "./generated.mjs";
 
 const headers = {
   "access-control-allow-origin": "https://jacks3456.github.io",
@@ -140,7 +140,7 @@ export class Planner extends DurableObject {
               {
                 role: "system",
                 content: task
-                  ? filePrompt
+                  ? (task === "select" ? fileSelectPrompt : filePrompt)
                   : chat
                     ? chatPrompt
                     : prompt +
@@ -149,7 +149,7 @@ export class Planner extends DurableObject {
               {
                 role: "user",
                 content: JSON.stringify({
-                  task,
+                  task: task === "query" ? "plan" : task,
                   question,
                   previous,
                   pending,

@@ -295,3 +295,191 @@ test("exact object details preserve similar names and keep adjacent values local
   assert.deepEqual(JSON.parse(follow).history[0].lookup, plan);
   assert.doesNotMatch(follow, /private|secret/);
 });
+
+import { runPlan } from "../app/files.ts";
+const fixture = dataset("local", [
+  ["编号", "类别", "等级", "份数"],
+  ["甲", "A", "高", 3],
+  ["乙", "A", "中", 1],
+  ["丙", "B", "高", 3],
+  ["丁", "A", "高（附加）", 2],
+]);
+const sumPlan = {
+  kind: "query",
+  scope: "previous",
+  spec: { metric: "份数", op: "总和" },
+};
+const remember = (a) => [{ q: "上轮", ai: true, a }];
+test("selection is private and survives an aggregate, then resets", async () => {
+  const a = await runPlan(fixture, [], {
+    kind: "lookup",
+    spec: { fields: ["编号"], filter: ["类别", "A"] },
+  });
+  const b = await runPlan(fixture, remember(a), sumPlan);
+  assert.equal(b.rows[0].value, 6);
+  const ctx = fileContext(fixture, remember(b));
+  assert.doesNotMatch(ctx, /indices|甲|乙|丁/);
+  assert.equal(JSON.parse(ctx).history[0].selection.matched, 3);
+  const c = await runPlan(fixture, remember(b), {
+    kind: "lookup",
+    scope: "previous",
+    spec: { fields: ["编号"], filter: ["等级", "高"] },
+  });
+  assert.deepEqual(c.rows, [{ c0: "甲" }]);
+  const reset = await runPlan(fixture, remember(c), {
+    ...sumPlan,
+    scope: "all",
+  });
+  assert.equal(reset.rows[0].value, 9);
+  await assert.rejects(runPlan(fixture, remember(reset), sumPlan));
+});
+test("rank boundaries retain ties and drill into exactly their source rows", async () => {
+  const a = await runPlan(fixture, [], {
+    kind: "query",
+    spec: {
+      group: "编号",
+      metric: "份数",
+      op: "总和",
+      order: "desc",
+      limit: 1,
+    },
+  });
+  assert.deepEqual(
+    a.rows.map((r) => r.label),
+    ["甲", "丙"],
+  );
+  assert.equal((await runPlan(fixture, remember(a), sumPlan)).rows[0].value, 6);
+});
+test("compound semantic and exact criteria before a subsequent sum", async () => {
+  const a = await runPlan(
+    fixture,
+    [],
+    {
+      kind: "lookup",
+      spec: {
+        fields: ["编号"],
+        filter: ["类别", "A"],
+        semantic: { field: "等级", label: "编号" },
+      },
+    },
+    async (context) => {
+      assert.equal(JSON.parse(context).values.length, 3);
+      return {
+        kind: "levels",
+        direction: "max",
+        levels: [
+          { id: 0, rank: 2, reason: "高" },
+          { id: 1, rank: 1, reason: "中" },
+          { id: 2, rank: 2, reason: "高，附加条件" },
+        ],
+      };
+    },
+  );
+  assert.deepEqual(a.selection.indices, [0, 3]);
+  const b = await runPlan(fixture, remember(a), sumPlan);
+  assert.equal(b.rows[0].value, 5);
+  const c = await runPlan(
+    fixture,
+    remember(b),
+    {
+      kind: "semantic",
+      scope: "previous",
+      spec: { field: "等级", label: "编号" },
+      aggregate: sumPlan.spec,
+    },
+    async () => ({ kind: "selection", groups: [{ reason: "附加", ids: [1] }] }),
+  );
+  assert.equal(c.rows[0].value, 2);
+  assert.deepEqual(c.selection.indices, [3]);
+});
+test("incomplete ranks and scope changes cannot silently widen a selection", async () => {
+  await assert.rejects(
+    runPlan(
+      fixture,
+      [],
+      { kind: "semantic", spec: { field: "等级", label: "编号" } },
+      async () => ({
+        kind: "levels",
+        levels: [{ id: 1, rank: 2 }],
+        direction: "max",
+      }),
+    ),
+  );
+  const w = {
+    ...fixture,
+    sheets: [
+      { ...fixture, name: "A" },
+      { ...fixture, name: "B" },
+    ],
+  };
+  const a = await runPlan(w, [], {
+    kind: "lookup",
+    spec: { sheet: "A", fields: [], filter: ["编号", "甲"] },
+  });
+  await assert.rejects(
+    runPlan(w, remember(a), {
+      ...sumPlan,
+      spec: { ...sumPlan.spec, sheet: "B" },
+    }),
+  );
+  assert.equal((await runPlan(w, remember(a), sumPlan)).rows[0].value, 3);
+});
+
+test("nested responses preserve scope and accept an object switch", async () => {
+  const a = await runPlan(fixture, [], {
+    kind: "plan",
+    scope: "all",
+    spec: { kind: "lookup", fields: ["类别"], filter: ["编号", "乙"] },
+  });
+  assert.equal(a.rows[0].c0, "A");
+  const b = await runPlan(fixture, remember(a), {
+    kind: "plan",
+    scope: "previous",
+    spec: { kind: "query", spec: sumPlan.spec },
+  });
+  assert.equal(b.rows[0].value, 1);
+  const c = await runPlan(fixture, remember(b), {
+    content: {
+      kind: "lookup",
+      scope: "all",
+      spec: { fields: ["类别"], filter: ["编号", "丙"] },
+    },
+  });
+  assert.equal(c.rows[0].c0, "B");
+});
+test("mean per distinct entity excludes empty entities and follows filters", () => {
+  const d = dataset("metrics", [
+    ["名称", "份数"],
+    ["甲", 1],
+    ["甲", 2],
+    ["乙", 5],
+    ["", 42],
+  ]);
+  const spec = { metric: "份数", group: "名称", op: "组均总和" };
+  assert.equal(executePlan(d, spec).rows[0].value, 4);
+  assert.equal(
+    executePlan(d, { ...spec, filter: ["名称", "甲"] }).rows[0].value,
+    3,
+  );
+  assert.throws(() => executePlan(d, { ...spec, group: "未知列" }));
+});
+
+test("semantic projections keep requested output fields without sending them for classification", async () => {
+  const result = await runPlan(
+    fixture,
+    [],
+    {
+      kind: "semantic",
+      spec: { field: "等级", label: "编号", fields: ["编号", "份数"] },
+    },
+    async (ctx) => {
+      assert.doesNotMatch(ctx, /份数/);
+      return { kind: "selection", groups: [{ ids: [0], reason: "高" }] };
+    },
+  );
+  assert.deepEqual(
+    result.rows.map((row) => row.extra0),
+    ["3", "3"],
+  );
+  assert.equal(result.file.headers.at(-1), "份数");
+});

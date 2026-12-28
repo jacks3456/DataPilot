@@ -109,7 +109,10 @@ def test_file_plan_api(monkeypatch):
     import httpx
 
     def fake(url, **kwargs):
-        assert kwargs["json"]["messages"][0]["content"] == main.FILE_PROMPT
+        messages = kwargs["json"]["messages"]
+        task = json.loads(messages[1]["content"])["task"]
+        assert task in ("plan", "select")
+        assert messages[0]["content"] == (main.FILE_SELECT_PROMPT if task == "select" else main.FILE_PROMPT)
         return httpx.Response(200, request=httpx.Request("POST",url),
             json={"choices":[{"message":{"content":'{"kind":"clarify","message":"哪一列？"}'}}]})
     monkeypatch.setenv("DEEPSEEK_API_KEY","fake")
@@ -117,4 +120,5 @@ def test_file_plan_api(monkeypatch):
     with TestClient(main.app) as client:
         body = {"file_task":"query","context":"{}","question":"哪个最高"}
         assert client.post("/api/file-plan",json=body).json()["kind"] == "clarify"
+        assert client.post("/api/file-plan",json={**body,"file_task":"select"}).json()["kind"] == "clarify"
         assert client.post("/api/file-plan",json={**body,"file_task":"run"}).status_code == 422

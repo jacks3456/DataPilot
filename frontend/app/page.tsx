@@ -30,15 +30,10 @@ import {
 import { restore, save, remove, erase, type Turn, type Chat } from "./history";
 import {
   analyze,
-  unionDistinct,
   recoverHeaders,
   loadFile,
   prompts,
-  executePlan,
-  compareSheets,
-  retrieveRows,
-  textCandidates,
-  selectText,
+  runPlan, unwrapModel,
   fileContext,
   fileReport,
 } from "./files";
@@ -383,46 +378,19 @@ export default function Page() {
                   ? data.detail
                   : "无法连接 DeepSeek，请稍后重试。",
               );
-            return data;
+            return unwrapModel(data);
           };
           const data = await requestPlan(
             profile ? "profile" : "query",
             fileContext(d, prev, q),
           );
-          if (data?.kind === "semantic" && !profile) {
-            const { context } = textCandidates(d, data.spec);
-            stage(`正在用 DeepSeek 比较「${data.spec.field}」的去重文本…`);
-            const selection = await requestPlan("select", context);
-            if (
-              selection?.kind === "clarify" &&
-              typeof selection.message === "string"
-            )
-              update({ q, ai: true, a: message("clarify", selection.message) });
-            else if (selection?.kind === "selection")
-              update({
-                q,
-                ai: true,
-                a: selectText(d, data.spec, selection.groups),
-              });
-            else throw Error("未获得可核对的文本筛选结果，请重试。");
-          } else if (data?.kind === "report") report();
-          else if (data?.kind === "query" && !profile) {
-            const p = data.spec;
-            if (!p || typeof p !== "object")
-              throw Error("缺少分析计划，请重新提问。");
-            update({ q, ai: true, a: executePlan(d, p) });
-          } else if (data?.kind === "compare" && !profile) {
-            update({ q, ai: true, a: compareSheets(d, data.specs) });
-          } else if (data?.kind === "unionDistinct" && !profile) {
-            update({ q, ai: true, a: unionDistinct(d, data.specs) });
-          } else if (data?.kind === "overview" && !profile) {
-            update({
-              q,
-              ai: true,
-              a: analyze(d, data.missing ? "缺失值" : "概览"),
+          if (data?.kind === "report") report();
+          else if (!profile && data?.kind !== "clarify") {
+            const a = await runPlan(d, prev, data, async (context) => {
+              stage("正在比较文本并核对匹配记录…");
+              return requestPlan("select", context);
             });
-          } else if (data?.kind === "lookup" && !profile) {
-            update({ q, ai: true, a: retrieveRows(d, data.spec) });
+            update({ q, ai: true, a });
           } else if (
             (data?.kind === "clarify" ||
               (profile && data?.kind === "profile")) &&

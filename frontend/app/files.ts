@@ -371,7 +371,12 @@ export function calculate(d: Dataset, spec: Spec): Answer {
         (Number(a.value) - Number(b.value)) * (order === "asc" ? 1 : -1),
     );
   const totalGroups = rows.length;
-  if (limit) rows.splice(limit);
+  if (limit) {
+    let end = limit;
+    while (end < rows.length && rows[end].value === rows[limit - 1].value)
+      end++;
+    rows.splice(end);
+  }
   const title =
     (group ? "按" + (spec.grain || group) + " · " : "") +
     (count ? "" : spec.metric) +
@@ -386,7 +391,7 @@ export function calculate(d: Dataset, spec: Spec): Answer {
     " 组，" +
     (order
       ? (order === "asc" ? "升序" : "降序") +
-        (limit ? "前 " + limit + " 组" : "") +
+        (limit ? "前 " + limit + " 组（含并列）" : "") +
         "，"
       : "") +
     (count ? "统计所有匹配行。" : "计算时跳过空值。");
@@ -394,7 +399,10 @@ export function calculate(d: Dataset, spec: Spec): Answer {
     Number(a.value) >= Number(b.value) ? a : b,
   );
   const highlight =
-    group && rows.length > 1 && order !== "asc"
+    group &&
+    rows.length > 1 &&
+    order !== "asc" &&
+    rows.filter((r) => r.value === top.value).length === 1
       ? String(top.label) +
         " 的" +
         headers[1] +
@@ -472,6 +480,14 @@ export function fileContext(d: Dataset, history: Exchange[], question = "") {
     .slice(-5)
     .map((t) => ({
       question: t.q,
+      selection: t.a?.selection
+        ? {
+            sheet: t.a.selection.sheet,
+            kind: t.a.selection.kind,
+            field: t.a.selection.field,
+            matched: t.a.selection.indices.length,
+          }
+        : undefined,
       spec: t.a?.file?.spec,
       specs: t.a?.file?.specs,
       lookup:
@@ -651,6 +667,48 @@ export function executePlan(d: Dataset, input: Spec): Answer {
   )
     throw Error("模型返回的工作表无效。");
   const { sheet, metric, group, op, filter, order, limit, grain } = input;
+  if (op === "组均总和") {
+    const source =
+      d.sheets?.find((s) => s.name === sheet) ?? (!d.sheets ? d : undefined);
+    if (
+      !source ||
+      !group ||
+      grain ||
+      order ||
+      limit ||
+      !source.keys.includes(group)
+    )
+      throw Error("请指定有效的分母字段。");
+    const idx = source.keys.indexOf(group);
+    const records = source.rows.filter((row) => row[idx]);
+    const total = calculate(
+      { ...source, rows: records },
+      { metric, group: "", op: "总和", filter },
+    );
+    const count = calculate(
+      { ...source, rows: records },
+      { metric: group, group: "", op: "去重数", filter },
+    );
+    const n = Number(count.rows[0].value),
+      sum = Number(total.rows[0].value);
+    if (!n) throw Error("没有可计算的非空分组。");
+    const title = "每个" + group + "的平均" + metric;
+    return {
+      ...total,
+      rows: [{ value: sum / n }],
+      sql:
+        total.sql +
+        "\n" +
+        sum +
+        " ÷ " +
+        n +
+        " 个不同的" +
+        group +
+        "（排除空分组）",
+      params: input,
+      file: { ...total.file!, spec: input, title, headers: [title] },
+    };
+  }
   const spec = {
     metric: metric ?? "",
     group: group ?? "",
@@ -732,7 +790,7 @@ export function retrieveRows(
     ? s.rows.filter((r) => r[s.keys.indexOf(filter[0])] === filter[1])
     : s.rows;
   if (!matching.length) throw Error("没有符合条件的记录。");
-  if (filter && matching.length === 1 && fields.length > 1) {
+  if (matching.length === 1 && fields.length > 1) {
     const record = matching[0];
     return {
       ...metadata(s).base,
@@ -742,13 +800,13 @@ export function retrieveRows(
       })),
       columns: ["field", "content"],
       params: p,
-      summary: filter[0] + "「" + filter[1] + "」的详细信息。",
+      summary: filter
+        ? filter[0] + "「" + filter[1] + "」的详细信息。"
+        : "匹配 1 条记录。",
       sql:
         s.name +
         " · " +
-        filter[0] +
-        " = " +
-        filter[1] +
+        (filter ? filter.join(" = ") : "当前范围") +
         "，精确匹配 1 条记录。",
       file: {
         title: "记录详情",
@@ -916,6 +974,12 @@ export function selectText(
     .join(" ");
   return {
     ...metadata(source).base,
+    selection: {
+      sheet: p.sheet,
+      kind: "semantic",
+      field: p.field,
+      indices: source.rows.flatMap((r, k) => (reasons.has(r[i]) ? [k] : [])),
+    },
     columns: ["label", "reason", "evidence"],
     rows: rows.slice(0, 500),
     truncated: rows.length > 500,
@@ -937,4 +1001,232 @@ export function selectText(
       headers: [p.label, "判断依据", p.field + "（原文）"],
     },
   };
+}
+
+export function unwrapModel<
+  T extends { kind?: string; content?: unknown; spec?: unknown },
+>(value: T): T {
+  if (
+    value &&
+    !value.kind &&
+    value.content &&
+    typeof value.content === "object" &&
+    "kind" in value.content
+  )
+    value = value.content as T;
+  const nested = value?.spec;
+  if (
+    value?.kind === "plan" &&
+    nested &&
+    typeof nested === "object" &&
+    "kind" in nested &&
+    typeof nested.kind === "string"
+  ) {
+    const { kind, ...fields } = nested;
+    return {
+      ...value,
+      kind,
+      spec: "spec" in fields ? fields.spec : fields,
+    } as T;
+  }
+  return value;
+}
+
+type ModelPlan = {
+  kind: string;
+  scope?: "previous" | "all";
+  specs?: Spec[];
+  missing?: boolean;
+  spec?: Partial<Spec> & {
+    semantic?: TextPlan;
+    field?: string;
+    label?: string;
+    fields?: string[];
+  };
+  aggregate?: Spec;
+};
+
+// The model identifies the scope; row membership never leaves the browser.
+export async function runPlan(
+  d: Dataset,
+  history: Exchange[],
+  plan: ModelPlan,
+  select: (context: string) => Promise<{
+    kind: string;
+    message?: string;
+    groups?: Parameters<typeof selectText>[2];
+    direction?: "min" | "max";
+    levels?: { id: number; rank: number; reason: string }[];
+  }>,
+): Promise<Answer> {
+  plan = unwrapModel(plan);
+  if (!plan || (plan.scope && !["previous", "all"].includes(plan.scope)))
+    throw Error("无法确认查询范围，请重新提问。");
+  // Normalize equivalent model envelopes before selecting or computing any rows.
+  if (plan.kind === "plan" && plan.spec?.op) plan = { ...plan, kind: "query" };
+  if (plan.spec?.semantic) {
+    const { semantic, ...base } = plan.spec;
+    if (
+      !["lookup", "query"].includes(plan.kind) ||
+      !semantic.field ||
+      !semantic.label ||
+      (semantic.sheet && base.sheet && semantic.sheet !== base.sheet)
+    )
+      throw Error("组合筛选的来源或判断字段不明确。");
+    plan = {
+      ...plan,
+      kind: "semantic",
+      spec: {
+        ...base,
+        field: semantic.field,
+        label: semantic.label,
+        sheet: base.sheet || semantic.sheet,
+      },
+      aggregate:
+        plan.kind === "query" && base.op
+          ? ({ ...base, filter: undefined } as Spec)
+          : plan.aggregate,
+    };
+  }
+  const previous =
+    plan.scope === "previous"
+      ? history.findLast((t) => t.ai && t.a)?.a?.selection
+      : undefined;
+  if (plan.scope === "previous" && !previous)
+    throw Error("上次结果没有可复用的明细范围，请说明筛选条件。");
+  if (plan.kind === "overview")
+    return analyze(d, plan.missing ? "缺失值" : "概览");
+  if (plan.kind === "unionDistinct" && !previous)
+    return unionDistinct(d, plan.specs!);
+  if (plan.kind === "compare" && !previous)
+    return compareSheets(d, plan.specs!);
+  const p = plan.spec ?? {};
+  if (plan.kind === "query" && !p.op && Array.isArray(p.fields))
+    plan = { ...plan, kind: "lookup" };
+  const sheet = p.sheet || previous?.sheet;
+  if (!d.sheets && sheet && sheet !== d.name) throw Error("未找到指定工作表。");
+  const source = d.sheets ? d.sheets.find((s) => s.name === sheet) : d;
+  if (!source || (previous && previous.sheet !== sheet))
+    throw Error("请确认查询与上次筛选使用同一工作表。");
+  let ids = previous ? previous.indices.slice() : source.rows.map((_, i) => i);
+  const scoped = (): Dataset => ({
+    ...source,
+    rows: ids.map((i) => source.rows[i]),
+  });
+  const filter = p.filter;
+  if (filter != null) {
+    if (
+      !Array.isArray(filter) ||
+      filter.length !== 2 ||
+      !source.keys.includes(filter[0]) ||
+      typeof filter[1] !== "string"
+    )
+      throw Error("筛选字段或取值无效。");
+  }
+  let a: Answer;
+  if (
+    plan.kind === "compare" &&
+    previous &&
+    plan.specs?.every((x) => !x.sheet || x.sheet === sheet)
+  ) {
+    a = compareSheets(
+      scoped(),
+      plan.specs.map((x) => ({ ...x, sheet: undefined })),
+    );
+  } else if (plan.kind === "semantic") {
+    if (filter)
+      ids = ids.filter(
+        (i) => source.rows[i][source.keys.indexOf(filter[0])] === filter[1],
+      );
+    const subset = scoped(),
+      textPlan = p as TextPlan;
+    const { context, distinct } = textCandidates(subset, textPlan);
+    const selected = unwrapModel(await select(context));
+    if (selected?.kind === "levels") {
+      const { levels, direction } = selected;
+      if (
+        !Array.isArray(levels) ||
+        levels.length !== distinct.length ||
+        new Set(levels.map((v) => v?.id)).size !== distinct.length ||
+        levels.some(
+          (v) =>
+            !v ||
+            !Number.isInteger(v.id) ||
+            v.id < 0 ||
+            v.id >= distinct.length ||
+            !Number.isSafeInteger(v.rank),
+        ) ||
+        (direction !== "min" && direction !== "max")
+      )
+        throw Error("无法核对全部候选等级，请重新提问。");
+      const best = (direction === "max" ? Math.max : Math.min)(
+        ...levels.map((v) => v.rank),
+      );
+      selected.groups = levels
+        .filter((v) => v.rank === best)
+        .map((v) => ({ ids: [v.id], reason: v.reason }));
+    } else if (selected?.kind !== "selection")
+      throw Error(selected?.message || "未获得有效判断，请补充条件。");
+    a = selectText(subset, textPlan, selected.groups!);
+    ids = a.selection!.indices.map((i) => ids[i]);
+    if (!plan.aggregate && p.fields && a.file) {
+      if (
+        !Array.isArray(p.fields) ||
+        p.fields.length > source.keys.length ||
+        p.fields.some((k) => !source.keys.includes(k))
+      )
+        throw Error("查询字段不存在。");
+      const extra = [...new Set(p.fields)].filter(
+        (k) => k !== p.field && k !== p.label,
+      );
+      extra.forEach((key, index) => {
+        const column = "extra" + index;
+        const j = source.keys.indexOf(key);
+        a.columns.push(column);
+        a.file!.headers.push(key);
+        a.rows.forEach((row, k) => {
+          row[column] = source.rows[ids[k]][j];
+        });
+      });
+    }
+    if (plan.aggregate) {
+      if (
+        plan.aggregate.filter ||
+        (plan.aggregate.sheet && plan.aggregate.sheet !== sheet)
+      )
+        throw Error("附加统计范围无效。");
+      a = executePlan(scoped(), { ...plan.aggregate, sheet: undefined });
+    }
+  } else if (plan.kind === "lookup" || plan.kind === "query") {
+    const subset = scoped();
+    a =
+      plan.kind === "lookup"
+        ? retrieveRows(subset, p as Parameters<typeof retrieveRows>[1])
+        : executePlan(subset, { ...p, sheet: undefined } as Spec);
+    if (filter)
+      ids = ids.filter(
+        (i) => source.rows[i][source.keys.indexOf(filter[0])] === filter[1],
+      );
+    if (plan.kind === "query" && p.group && p.limit) {
+      if (a.truncated || p.grain) return a;
+      const groupIndex = source.keys.indexOf(p.group);
+      const labels = new Set(a.rows.map((r) => r.label));
+      ids = ids.filter((i) => labels.has(source.rows[i][groupIndex] || "(空)"));
+    }
+  } else throw Error("模型未返回可执行的分析计划，请重新提问。");
+  if (a.file?.spec && sheet) a.file.spec.sheet = sheet;
+  if (previous || filter || plan.kind === "semantic" || (p.group && p.limit)) {
+    a.selection = {
+      sheet,
+      indices: ids,
+      kind: plan.kind,
+      field: p.field ?? filter?.[0] ?? (p.group || previous?.field),
+    };
+  }
+  const prefix =
+    (sheet ? sheet + " · " : "") +
+    (previous ? "沿用上轮 " + previous.indices.length + " 条记录 · " : "");
+  if (a.file && prefix) a.file.period = prefix + a.file.period;
+  a.sql = prefix + a.sql;
+  return a;
 }

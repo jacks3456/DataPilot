@@ -1,6 +1,12 @@
 import type { Spec } from "./files";
 export type Row = Record<string, string | number | null>;
 export type Answer = {
+  selection?: {
+    sheet?: string;
+    indices: number[];
+    kind: string;
+    field?: string;
+  };
   file?: {
     spec?: Spec;
     specs?: Spec[];
